@@ -153,7 +153,7 @@ bool first_instance(const wchar_t* name) {
     return false;
 }
 
-bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths) {
+bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, bool add) {
     size_t chars = 2;
     for (auto& path : paths) {
         if (!good_path(path.c_str(), path.size()) || path.find(L'\0') != Str::npos) return false;
@@ -165,7 +165,7 @@ bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths) {
     UINT32 count = UINT32(paths.size());
     memcpy(text.data(), &count, 4);
     for (auto& path : paths) text.append(path.c_str(), path.size() + 1);
-    COPYDATASTRUCT data{FILES_MAGIC, DWORD(text.size() * 2), text.data()};
+    COPYDATASTRUCT data{ULONG_PTR(FILES_MAGIC) + add, DWORD(text.size() * 2), text.data()};
 
     // The first copy may still be starting, or closing.
     for (ULONGLONG end = GetTickCount64() + 3000; GetTickCount64() < end; Sleep(30)) {
@@ -173,7 +173,7 @@ bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths) {
         if (!window) continue;
         DWORD process = 0;
         GetWindowThreadProcessId(window, &process);
-        AllowSetForegroundWindow(process);
+        if (!add) AllowSetForegroundWindow(process);
         DWORD_PTR answer = 0;
         if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &answer))
             return answer != 0;
@@ -182,10 +182,10 @@ bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths) {
     return false;
 }
 
-bool received_files(long long lparam, std::vector<Str>& paths) {
+bool received_files(long long lparam, std::vector<Str>& paths, bool* add) {
     paths.clear();
     auto data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
-    if (!data || data->dwData != FILES_MAGIC || !data->lpData) return false;
+    if (!data || (data->dwData != FILES_MAGIC && data->dwData != FILES_MAGIC + 1) || !data->lpData) return false;
     size_t size = data->cbData;
     if (size < 4 || size % 2 || size > MAX_MESSAGE) return false;
     UINT32 count;
@@ -202,6 +202,7 @@ bool received_files(long long lparam, std::vector<Str>& paths) {
     }
     if (found.size() != count) return false;
     paths = std::move(found);
+    if (add) *add = data->dwData != FILES_MAGIC;
     return true;
 }
 
@@ -349,7 +350,7 @@ bool MicLevel::muted() const { return me->muted; }
 // ---- file associations
 
 #define PROG_ID L"Workstation.Wasabi.Audio"
-constexpr const wchar_t* TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac"};
+constexpr const wchar_t* TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff"};
 
 struct Entry {
     Str key;
@@ -376,7 +377,13 @@ struct Registration {
         entries.push_back({able, L"ApplicationName", L"Wasabi"});
         entries.push_back({able, L"ApplicationDescription", L"Voice recorder and music player"});
         entries.push_back({able, L"ApplicationIcon", icon});
+        entries.push_back({classes + L"AppUserModelId\\Workstation.Wasabi", L"DisplayName", L"Wasabi"});  // the name in Windows' media controls
         for (auto type : TYPES) {
+            Str verb = classes + L"SystemFileAssociations\\" + type + L"\\shell\\Wasabi.Add";
+            entries.push_back({verb, L"", L"Add to Wasabi"});
+            entries.push_back({verb, L"Icon", icon});
+            entries.push_back({verb, L"MultiSelectModel", L"Player"});
+            entries.push_back({verb + L"\\command", L"", L"\"" + exe + L"\" --add \"%1\""});
             entries.push_back({by_name + L"\\SupportedTypes", type, L""});
             entries.push_back({classes + type + L"\\OpenWithProgids", PROG_ID, L"", REG_NONE});
             entries.push_back({able + L"\\FileAssociations", type, PROG_ID});

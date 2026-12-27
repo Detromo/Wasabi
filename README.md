@@ -75,27 +75,35 @@ Press N to mark a moment while recording or playing. Bookmarks show as blue tick
 
 [native/](native) is Wasabi itself: the same recorder as one small Windows program that needs no Python. The older Python version is still here and is called Recorder. Wasabi uses the same settings, bookmarks and recordings, so you can switch either way; run only one at a time. It adds:
 
-- M4A/AAC files, M3U playlists and a queue
-- Dropping files on the window, and "Open with" in Explorer
+- M4A/AAC, WMA and AIFF files, M3U playlists and a queue
+- Lists of your own: add files with L or **LIST**, drop them on the list, or drag tracks into another order. The list and the queue are kept when you close the program; a playlist file you opened changes only when you save it
+- Several tracks at once: Ctrl+click, Shift+click or Ctrl+A, then queue them, take them off the list, delete them or drag them
+- Undo for changes to the list, including opening another one. Deleted files come back from the Recycle Bin instead
+- Dropping files on the window, "Open with" in Explorer, and "Add to Wasabi" when you right-click music files (on Windows 11 under "Show more options"). It adds them to the list and the queue without starting to play
 - Artist and title from the file's tags
 - No gap between tracks, and even loudness (ReplayGain) for files that carry it
 - A choice of output device, balance, and a preamp in the equalizer
-- Media keys that work from any program
+- Media keys that work from any program, and the song with its buttons in the Windows volume flyout and on the lock screen. Turn both off by right-clicking the main window
+- A short fade when you pause or stop; right-click the main window to turn it off
 - Opens where you left off: the last track is selected and Play goes on from the same place
 - The track's name in the taskbar, and previous, play and next under its preview
 - Stop after this track, time left (click the clock), and going to a typed time
 - The mouse wheel changes the volume anywhere on the main panel, and moves 5 seconds on the seek bar
 - The window holds on to screen edges when you drag it there
 - Folders open with their subfolders; turn that off under **LIST**
-- Sorting by name, date, title or folder, either way round, and taking missing files off the list, under **LIST**
+- Sorting by name, date, title, album and track, or folder, either way round, and taking missing files off the list, under **LIST**
 - Your own equalizer sounds: set the levels, click the preset button and choose "Save these levels as"
 
 | Key (native version) | Action |
 |---|---|
-| J, F3 or Ctrl+F | Find, from anywhere. Enter plays, Shift+Enter adds to the queue |
+| J, F3 or Ctrl+F | Find, from anywhere, in names, titles, artists and albums; several words narrow it down. Enter plays, Shift+Enter adds to the queue |
 | Ctrl+J | Go to a time, such as 1:23 or 1:02:03 |
 | Ctrl+V | Stop after this track |
-| Q | Add the selected track to the queue, or take it out |
+| Q | Add the selected tracks to the queue, or take them out |
+| L | Add files to the list |
+| Ctrl+A, Shift+Up / Down | Select all, select more |
+| Ctrl+Delete | Take the selected tracks off the list; the files stay |
+| Ctrl+Z | Undo the last change to the list; again: redo |
 
 Install it from the repo root. No administrator rights:
 
@@ -121,7 +129,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File recorder\install.ps1
 
 Recordings go to `Documents\Recordings`. To change that, set `RECORDINGS_DIR` in the `.env` file at the repo root (see [.env.example](../.env.example)) and reopen the recorder.
 
-Window position, folder, volume, equalizer, microphone and the other choices are kept in `%APPDATA%\Workstation\recorder.json`. Delete it to start fresh. Bookmarks are in `bookmarks.json` beside it.
+Window position, folder, volume, equalizer, microphone and the other choices are kept in `%APPDATA%\Workstation\recorder.json`. Delete it to start fresh. Bookmarks are in `bookmarks.json` beside it, and your own list and queue in `list.m3u8` and `queue.m3u8`.
 
 ## "No microphone"
 

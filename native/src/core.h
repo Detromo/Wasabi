@@ -35,7 +35,7 @@ struct Settings {  // same file and names as the Python version, so nothing is l
     bool shuffle = false;
     Str repeat = L"off";  // off all one
     bool on_top = false;
-    Str sort = L"name", visual = L"spectrum";  // name date title path | spectrum scope off
+    Str sort = L"name", visual = L"spectrum";  // name date title album path | spectrum scope off
     bool playlist = false;
     int list_height = 190;
     bool cut = false;
@@ -52,6 +52,8 @@ struct Settings {  // same file and names as the Python version, so nothing is l
     Str list_file;                // the M3U playlist that is open; empty: a folder
     Str last_file;                // what was open when the program closed, and where in it (ms)
     int last_at = 0;
+    bool own_list = false;        // the list was put together or changed here: it is kept in list.m3u8 beside this file
+    bool fade = true;             // pause and stop fade out
     bool remaining = false, subfolders = true, reverse = false;  // clock counts down; folders are read with what is inside them; sort order
     Str presets;                  // own equalizer settings: "Name=1,2,...;" with ten bands and the preamp
 
@@ -86,15 +88,17 @@ public:
     bool load(const Str& folder, Str& error);       // unchanged files keep id, length and tags
     bool load_m3u(const Str& file, Str& error);     // .m3u/.m3u8: UTF-8 or ANSI, relative paths, #EXTINF, no http
     bool save_m3u(const Str& file, Str& error);     // UTF-8, relative paths where possible; then becomes the open file
+    bool write_m3u(const Str& file, const std::vector<TrackId>& ids, Str& error) const;  // only writes
     TrackId add(const Str& path, double seconds = UNKNOWN);  // into the list; the existing id if already there
     void add_all(const std::vector<Str>& paths);    // files and folders (not deeper), at the end; keeps their order
     void remove(TrackId id);                        // from the list only, never from the disk
     void move(TrackId id, int to);                  // only when an M3U is open
+    void move_all(const std::vector<TrackId>& ids, int before);  // together, to before this row; a folder becomes a list of its own
     void arrange();
     void sort_once(const Str& how, bool backwards); // a list of its own keeps its order, until asked to sort; "" only turns it round
     void mix_once();
     int drop_missing(std::vector<TrackId>& gone);   // off the list what is no longer on its drive; a drive that is away is left alone
-    std::vector<TrackId> find(const Str& text) const;  // in name, title, artist; ignores case
+    std::vector<TrackId> find(const Str& text) const;  // every word, in name, title, artist or album; ignores case
     void reshuffle(TrackId first = -1);
     TrackId step(TrackId current, int delta, bool automatic, bool peek = false);  // -1: none. peek: change nothing
 private:
@@ -102,7 +106,7 @@ private:
     std::vector<TrackId> order;  // shuffled
 };
 
-bool is_audio(const Str& path);  // wav mp3 flac ogg m4a aac
+bool is_audio(const Str& path);  // wav mp3 flac ogg m4a aac wma aif aiff
 Str rename_file(const Str& path, const Str& stem, Str& error);  // new path; empty and a readable error if it fails
 bool recycle(void* window, const Str& path);
 Str recordings_dir(const Str& env_file);  // RECORDINGS_DIR in the .env, else Documents\Recordings

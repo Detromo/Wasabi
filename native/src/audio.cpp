@@ -375,7 +375,7 @@ struct Mp3 : Raw {
     }
 };
 
-enum Kind { WAV, FLAC, OGG, MP3, AAC };
+enum Kind { WAV, FLAC, OGG, MP3, AAC, WMA };
 Kind sniff(FILE* f, const Str& path) {  // by what is in the file; the name decides only when that says nothing
     unsigned char h[16] = {};
     long long at = 0;
@@ -389,6 +389,7 @@ Kind sniff(FILE* f, const Str& path) {  // by what is in the file; the name deci
     if (is("RIFF") || is("RIFX") || is("RF64") || is("riff") || is("FORM")) return WAV;
     if (is("fLaC")) return FLAC;
     if (is("OggS")) return OGG;
+    if (!memcmp(h, "\x30\x26\xb2\x75\x8e\x66\xcf\x11", 8)) return WMA;
     if (!memcmp(h + 4, "ftyp", 4) || (h[0] == 0xff && (h[1] & 0xf6) == 0xf0)) return AAC;
     size_t dot = path.rfind(L'.');
     const wchar_t* end = dot == Str::npos ? L"" : path.c_str() + dot;
@@ -409,6 +410,7 @@ std::unique_ptr<Raw> open_raw(const Str& path) {
             if (!raw->rate && (f = open_file(path))) raw = std::make_unique<Flac>(f);  // FLAC can be in OGG too
             break;
         case AAC: fclose(f); raw = open_aac(path); break;
+        case WMA: fclose(f); raw = open_wma(path); break;
     }
     if (!raw || raw->rate < 1000 || raw->rate > 1000000 || raw->channels < 1 || raw->channels > 32) return nullptr;
     return raw;
@@ -779,7 +781,7 @@ class Engine {
     size_t ready_at = 0;
     double ready_place = 0, ready_rate = 1;
     float gain = 1, shown[SHOWN]{};
-    int fade = 0;
+    int fade = 0, fade_whole = FADE;
 
     void mark(long long at, double place, double rate) {
         Guard g(lock);
@@ -882,7 +884,7 @@ public:
         stretch.on = false;
         chain.reset();
         gain = gain_of(now.source);
-        fade = frame ? FADE : 0;
+        fade = frame ? FADE : 0, fade_whole = FADE;
         ended = !ok;
         Guard g(lock);
         made = 0, join_at = -1, count = 0;
@@ -891,6 +893,7 @@ public:
     }
     void clear() { now = {}, next = {}, before = {}, ready = {}, empty = true, join_at = -1; }
     void heard_join() { before = {}, join_at = -1; }
+    void soften() { if (frame) fade = fade_whole = RATE / 5; }  // come back slowly after a pause
 
     int render(float* out, int want) {
         int done = 0;
@@ -899,7 +902,7 @@ public:
             if (!n) break;
             float* p = out + done * 2;
             for (int i = 0; i < n && fade > 0; i++, fade--)
-                p[i * 2] *= 1 - float(fade) / FADE, p[i * 2 + 1] *= 1 - float(fade) / FADE;
+                p[i * 2] *= 1 - float(fade) / float(fade_whole), p[i * 2 + 1] *= 1 - float(fade) / float(fade_whole);
             chain.process(p, n, shown, unsigned(made), SHOWN - 1);
             Guard g(lock);
             made += n, done += n;
@@ -1137,7 +1140,7 @@ struct Opening final : Shared {
 
 struct Wish {  // what the window wants; the thread takes a copy
     unsigned round = 0, seeks = 0, nexts = 0;  // counted, so that each is done once
-    bool on = false, paused = false, has_next = false;
+    bool on = false, paused = false, has_next = false, quick = false;  // quick: the file is wanted back, so do not fade
     Source source, next;
     double target = -1;  // seconds, while a jump has not been made
     long long first = -1, last = -1;
@@ -1164,6 +1167,7 @@ struct Worker final : Shared {
     unsigned round = 0, seeks = 0, nexts = 0;
     bool dropped = false;                        // reopening after a dropout, not opening for the first time
     ULONGLONG try_until = 0, try_at = 0, end_by = 0;
+    bool softly = false;                          // the next pause was faded
     bool ready = true, told = false;             // open a device ahead of time; the window said which
 
     ~Worker() override {
@@ -1283,6 +1287,29 @@ struct Worker final : Shared {
         dropped = true, try_until = 0, end_by = 0;
     }
 
+    // Turn down over 200 ms while the sound goes on, unless something else is wanted meanwhile.
+    void fade_out() {
+        constexpr int STEPS = 20;
+        for (int i = 1; i <= STEPS && !quit; i++) {
+            {
+                Guard g(lock);
+                if (news && (wish.quick || (wish.on && !wish.paused))) return;
+            }
+            float left = 1 - float(i) / STEPS;
+            speaker->loud(left * left);
+            UINT32 queued = 0;
+            BYTE* to;
+            if (FAILED(speaker->client->GetCurrentPadding(&queued))) return;
+            if (int space = speaker->room - int(queued); space > 0) {
+                if (FAILED(speaker->render->GetBuffer(UINT32(space), &to))) return;
+                int got = engine.render(reinterpret_cast<float*>(to), space);
+                if (FAILED(speaker->render->ReleaseBuffer(UINT32(got), 0))) return;
+                speaker->written += got;
+            }
+            Sleep(10);
+        }
+    }
+
     // Keep the device's buffer full. Returns how many ms to sleep.
     DWORD play() {
         if (!open) {
@@ -1353,13 +1380,15 @@ struct Worker final : Shared {
         _mm_setcsr(_mm_getcsr() | 0x8040);  // numbers next to zero are zero: they would be very slow
         Str output;
         while (!quit) {
-            bool changed;
+            bool changed, sounding = now.on && !now.paused;
             {
                 Guard g(lock);
                 changed = news, news = false;
                 if (changed) now = wish, told = true;
             }
             if (changed) {
+                bool pauses = now.on && now.paused && now.round == round && now.seeks == seeks;
+                if (sounding && now.sound.fade && !now.quick && (pauses || !now.on) && open && speaker->running) fade_out(), softly = pauses;
                 change();
                 if (output != now.output) {
                     output = now.output, ready = true;
@@ -1375,7 +1404,11 @@ struct Worker final : Shared {
                 ms = play();
             }
             if (!now.on || now.paused) {
-                if (open && speaker->running) rest(), hush(false);
+                if (open && speaker->running) {
+                    rest(), hush(false);
+                    if (softly && now.on) engine.soften();
+                }
+                softly = false;
                 waiting(false);
                 try_until = 0;
                 // The device is opened ahead of time and kept, stopped: some drivers take 8 s or more to open or close it.
@@ -1442,6 +1475,7 @@ double file_seconds(const Str& path) {
     double seconds = kind == OGG ? ogg_seconds(f) : -1;
     fclose(f);
     if (kind == AAC) return aac_seconds(path);
+    if (kind == WMA) return wma_seconds(path);
     if (seconds >= 0) return seconds;
     auto raw = open_raw(path);
     long long frames = raw ? raw->length() : -1;
@@ -1477,7 +1511,7 @@ void Player::play(const Source& source, double start, bool paused) {
     ResetEvent(me->w->closed);
     me->ask([&](Wish& w) {
         w.round++, w.seeks++, w.nexts++;
-        w.on = true, w.paused = paused, w.has_next = false;
+        w.on = true, w.quick = false, w.paused = paused, w.has_next = false;
         w.source = source, w.target = std::max(0., start);
     });
 }
@@ -1491,7 +1525,7 @@ void Player::queue_next(const Source* next) {
 
 void Player::stop(bool wait) {
     ResetEvent(me->w->closed);
-    me->ask([](Wish& w) { w.round++, w.nexts++, w.on = w.paused = w.has_next = false, w.target = -1; });
+    me->ask([&](Wish& w) { w.quick = wait, w.round++, w.nexts++, w.on = w.paused = w.has_next = false, w.target = -1; });
     if (wait) WaitForSingleObject(me->w->closed, 5000);
 }
 

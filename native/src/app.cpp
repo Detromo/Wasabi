@@ -54,6 +54,7 @@ Sound App::sound() const {
     s.volume = set.volume;
     s.speed = set.speed;
     s.balance = set.balance;
+    s.fade = set.fade;
     if (set.eq) {
         std::copy(set.eq_bands, set.eq_bands + BANDS, s.bands);
         s.preamp = set.preamp;
@@ -434,10 +435,102 @@ void App::go_bookmark(int delta) {
 // ---- playlist
 
 void App::choose(int i) {
-    chosen = i;
+    chosen = anchor = i;
+    picked.clear();
+    if (selected() >= 0) picked.push_back(selected());
     if (i >= 0) top_row = std::min(std::max(top_row, i - room() + 1), i);
     scroll(0);
 }
+void App::choose_to(int i) {
+    if (view.empty()) return;
+    int start = anchor < 0 ? std::max(0, chosen) : std::min(anchor, int(view.size()) - 1);
+    choose(std::clamp(i, 0, int(view.size()) - 1));
+    anchor = start;
+    picked.assign(view.begin() + std::min(start, chosen), view.begin() + std::max(start, chosen) + 1);
+    std::sort(picked.begin(), picked.end());
+}
+void App::choose_also(int i) {
+    auto was = picked;
+    choose(i);
+    auto at = std::lower_bound(was.begin(), was.end(), view[i]);
+    if (at == was.end() || *at != view[i]) was.insert(at, view[i]);
+    else if (was.size() > 1) was.erase(at);
+    picked = std::move(was);
+    if (!is_picked(view[i])) {  // it went out: the nearest one that stays is the chosen one
+        for (int step = 1; step < int(view.size()); step++)
+            for (int one : {i - step, i + step})
+                if (one >= 0 && one < int(view.size()) && is_picked(view[one])) { chosen = one; return; }
+    }
+}
+void App::choose_all() {
+    if (view.empty()) return;
+    picked = view;
+    std::sort(picked.begin(), picked.end());
+    if (chosen < 0) chosen = 0;
+    dirty(rows_area());
+}
+bool App::is_picked(TrackId id) const { return std::binary_search(picked.begin(), picked.end(), id); }
+std::vector<TrackId> App::picks() const {
+    std::vector<TrackId> out;
+    for (TrackId id : view) if (is_picked(id)) out.push_back(id);
+    return out;
+}
+
+void App::remember() { undone = {list.tracks, list.folder, list.file, set.list_file, set.own_list, true}; }
+void App::undo() {
+    if (!undone.there) return say(L"Nothing to undo");
+    Kept now{list.tracks, list.folder, list.file, set.list_file, set.own_list, true};
+    list.tracks = undone.tracks, list.folder = undone.folder, list.file = undone.file;
+    set.list_file = undone.list_file, set.own_list = undone.own;
+    undone = std::move(now);  // again: back
+    if (!list.folder.empty()) set.folder = same(list.folder, out) ? L"" : list.folder;
+    list.arrange();
+    after_list();
+    say(L"Undone. Ctrl+Z again: redo");
+}
+// Off the list, not off the disk.
+void App::take_off() {
+    auto gone = picks();
+    if (gone.empty() || !open(Panel::Playlist)) return;
+    remember();
+    int after = -1;
+    for (int i = chosen; i < int(view.size()) && after < 0; i++) if (!is_picked(view[i])) after = view[i];
+    for (TrackId id : gone) {
+        if (current == id && playing) halt();
+        if (current == id) current = -1;
+        if (cut_track == id) cut_show(-1);
+        list.tracks.erase(std::find(list.tracks.begin(), list.tracks.end(), id));
+    }
+    list.folder.clear();
+    list.arrange();
+    edited();
+    after_list(after);
+    show();
+    say(L"Taken off the list: " + std::to_wstring(gone.size()) + L". Ctrl+Z brings it back");
+}
+void App::drop_rows() {
+    int to = drop_row;
+    drop_row = -1;
+    dirty(rows_area());
+    if (view.size() != list.tracks.size()) return say(L"Empty the find box first, then move tracks");
+    auto moved = picks();
+    Kept last = undone;
+    remember();
+    list.move_all(moved, to);
+    if (list.tracks == undone.tracks) {
+        list.folder = undone.folder;
+        undone = std::move(last);
+        return;
+    }
+    bool folder = !undone.folder.empty();
+    list.arrange();
+    edited();
+    after_list(selected());
+    picked = moved;
+    std::sort(picked.begin(), picked.end());
+    if (folder) say(L"Now a list of your own. Ctrl+Z undoes it");
+}
+
 void App::scroll(int rows) {
     top_row = std::max(0, std::min(top_row + rows, int(view.size()) - room()));
     if (open(Panel::Playlist)) dirty(rows_area());
@@ -461,24 +554,44 @@ void App::after_list(TrackId id) {
     plan_next();
     dirty_all();
     scan();
+    if (set.own_list) keep_lists();
+}
+void App::edited() {
+    if (list.folder.empty()) set.own_list = true;
+}
+void App::keep_lists() {
+    Str error, queued = data + L"\\queue.m3u8";
+    if (set.own_list) list.write_m3u(data + L"\\list.m3u8", list.tracks, error);
+    if (list.queue.empty()) DeleteFileW(queued.c_str());
+    else list.write_m3u(queued, list.queue, error);
 }
 
 void App::open_folder(const Str& folder) {
     Str error;
+    if (!list.tracks.empty() && !same(folder, list.folder)) remember();  // Ctrl+Z also brings back the list this one replaces
     if (!list.load(folder, error) && !same(folder, out)) say(L"Cannot open the folder: " + error);
     set.folder = same(folder, out) ? L"" : folder;
     set.list_file.clear();
+    set.own_list = false;
     after_list();
 }
 
+bool App::open_list(const Str& path) {
+    Str error;
+    Kept was{list.tracks, list.folder, list.file, set.list_file, set.own_list, true};
+    if (!list.load_m3u(path, error)) return say(L"Cannot open the playlist: " + error), false;
+    undone = std::move(was);
+    set.list_file = list.file;
+    set.own_list = false;
+    return true;
+}
 // Files from Explorer, dropped or on the command line. One file: its folder, so that Next works.
 void App::open_files(std::vector<Str> paths) {
     if (paths.empty()) return;
     Str error;
     TrackId first = -1;
     if (is_list(paths[0])) {
-        if (!list.load_m3u(paths[0], error)) return say(L"Cannot open the playlist: " + error);
-        set.list_file = list.file;
+        if (!open_list(paths[0])) return;
     } else if (paths.size() == 1 && is_folder(paths[0])) open_folder(paths[0]);
     else if (paths.size() == 1) {
         if (!is_audio(paths[0])) return say(L"Cannot play this kind of file");
@@ -488,13 +601,15 @@ void App::open_files(std::vector<Str> paths) {
         };
         look_up();
         if (first < 0 && !same(list.folder, folder_of(paths[0]))) open_folder(folder_of(paths[0])), look_up();
-        if (first < 0) first = list.add(paths[0]);
+        if (first < 0) first = list.add(paths[0]), edited();
     } else {
+        remember();
         list.folder = list.file = L"";
         list.tracks.clear();
         list.queue.clear();
         list.add_all(paths);
         set.list_file.clear();
+        edited();
     }
     SetWindowTextW(find_box, L"");
     if (first < 0 && !list.tracks.empty()) first = list.tracks[0];
@@ -544,7 +659,11 @@ void App::scanned(void* result) {
         t.tags = std::move(one.tags);
         t.scanned = true;
     }
-    if (batch->last && set.sort == L"title" && !list.folder.empty() && !edit) {  // the titles are known only now
+    if (batch->last && sort_later >= 0 && list.folder.empty() && !edit) {
+        int how = sort_later;
+        sort_later = -1;
+        sort_list(how);
+    } else if (batch->last && (set.sort == L"title" || set.sort == L"album") && !list.folder.empty() && !edit) {  // the titles are known only now
         int row = top_row;
         list.arrange();
         refilter();
@@ -583,7 +702,7 @@ static LRESULT CALLBACK edit_keys(HWND box, UINT m, WPARAM w, LPARAM l) {
     bool find = box == app->find_box;
     if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
         if (!find) w == VK_RETURN ? app->finish_edit() : app->cancel_edit();
-        else if (w == VK_RETURN && GetKeyState(VK_SHIFT) < 0) app->toggle_queue(app->selected());
+        else if (w == VK_RETURN && GetKeyState(VK_SHIFT) < 0) app->toggle_queue(app->picks());
         else if (w == VK_RETURN) app->play(app->selected());
         else {
             SetWindowTextW(box, L"");
@@ -636,35 +755,59 @@ void App::jump_box() {
     float x = skin().title.x, y = skin().title.y;
     edit_box(EDIT_TIME, {u(x), u(y - 8), u(x + 90), u(y + 9)}, clock_text(position()), 10, Face::Normal, false);
 }
-void App::toggle_queue(TrackId id) {
-    if (id < 0) return;
-    auto at = std::find(list.queue.begin(), list.queue.end(), id);
-    if (at == list.queue.end()) list.queue.push_back(id);
-    else list.queue.erase(at);
+void App::toggle_queue(const std::vector<TrackId>& ids) {  // in, or out if all of them were in
+    auto queued = [&](TrackId id) { return std::find(list.queue.begin(), list.queue.end(), id); };
+    bool all = std::all_of(ids.begin(), ids.end(), [&](TrackId id) { return queued(id) != list.queue.end(); });
+    for (TrackId id : ids) {
+        if (all) list.queue.erase(queued(id));
+        else if (queued(id) == list.queue.end()) list.queue.push_back(id);
+    }
     plan_next();
     dirty_all();
 }
-// 0 name, 1 date, 2 title, 3 folder, 4 turn round, 5 mix. A folder stays sorted; other lists are put in order once.
+void App::add_files(const std::vector<Str>& paths) {
+    size_t before = list.tracks.size();
+    Kept last = undone;
+    remember();
+    list.add_all(paths);
+    if (list.tracks.size() == before) return undone = std::move(last), say(paths.empty() ? L"" : L"Nothing new to add");
+    set.list_file = list.file;
+    edited();
+    after_list();
+    size_t count = list.tracks.size() - before;
+    say(L"Added " + std::to_wstring(count) + (count == 1 ? L" file" : L" files"));
+}
+// 0 name, 1 date, 2 title, 3 folder, 4 turn round, 5 mix, 6 album. A folder stays sorted; other lists are put in order once.
 void App::sort_list(int how) {
-    static const wchar_t* const names[] = {L"name", L"date", L"title", L"path"};
-    if (!list.folder.empty() && how < 5) {
+    static const wchar_t* const names[] = {L"name", L"date", L"title", L"path", L"", L"", L"album"};
+    sort_later = -1;
+    if (!list.folder.empty() && how != 5) {
         if (how == 4) set.reverse = list.reverse = !set.reverse;
         else set.sort = list.sort = names[how];
-    } else if (how == 5) {
+    } else if (remember(); how == 5) {
         if (!list.folder.empty()) list.folder.clear(), set.list_file.clear();  // no longer that folder's order
         list.mix_once();
-    } else list.sort_once(how == 4 ? L"" : names[how], how == 4);
+    } else {
+        list.sort_once(names[how], how == 4);
+        if (how == 2 || how == 6)
+            for (TrackId id : list.tracks) if (!list.at(id).scanned) sort_later = how;
+    }
     list.arrange();
+    edited();
     after_list();
 }
 void App::drop_missing() {
     std::vector<TrackId> gone;
+    Kept last = undone;
+    remember();
     int count = list.drop_missing(gone);
+    if (!count) undone = std::move(last);
     for (TrackId id : gone) {
         if (current == id && playing) halt();
         if (current == id) current = -1;
         if (cut_track == id) cut_show(-1);
     }
+    if (count) edited();
     after_list();
     say(count ? L"Taken off the list: " + std::to_wstring(count) + (count == 1 ? L" missing file" : L" missing files") : L"No files are missing");
 }
@@ -720,6 +863,7 @@ void App::finish_edit() {
         marks->put(path, times);
         cancel_edit();
         list.arrange();
+        edited();
     }
     if (!path.empty()) after_list(id);
     if (was.at >= 0) play(id, was.at, was.paused, false);
@@ -729,26 +873,40 @@ void App::finish_edit() {
     dirty_all();
 }
 void App::erase() {
-    TrackId id = selected();
-    if (id < 0 || !open(Panel::Playlist) || busy(id)) return;
-    Str path = list.at(id).path;
-    if (MessageBoxW(window, (L"Move this file to the Recycle Bin?\n\n" + file_name(path)).c_str(), L"Wasabi", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    Released was = release(id);
-    bool gone = false;
-    for (int tries = 0; tries < 10 && !(gone = recycle(window, path)); tries++) Sleep(50);
-    if (gone) {
-        int at = chosen;
-        TrackId after = at + 1 < int(view.size()) ? view[at + 1] : at > 0 ? view[at - 1] : -1;
+    auto ids = picks();
+    if (ids.empty() || !open(Panel::Playlist)) return;
+    for (TrackId id : ids) if (busy(id)) return;
+    Str what = ids.size() == 1 ? L"Move this file to the Recycle Bin?\n\n" + file_name(list.at(ids[0]).path)
+        : L"Move these " + std::to_wstring(ids.size()) + L" files to the Recycle Bin?\n\n" + file_name(list.at(ids[0]).path) + L"\n" + file_name(list.at(ids[1]).path)
+          + (ids.size() > 2 ? L"\n…" : L"");
+    if (MessageBoxW(window, what.c_str(), L"Wasabi", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    TrackId after = -1;
+    for (int i = chosen; i < int(view.size()) && after < 0; i++) if (!is_picked(view[i])) after = view[i];
+    for (int i = chosen; i >= 0 && after < 0; i--) if (!is_picked(view[i])) after = view[i];
+    size_t done = 0;
+    Str failed;
+    for (TrackId id : ids) {
+        Str path = list.at(id).path;
+        Released was = release(id);
+        bool gone = false;
+        for (int tries = 0; tries < 10 && !(gone = recycle(window, path)); tries++) Sleep(50);
+        if (!gone) {
+            failed = path, after = id;
+            if (was.at >= 0) play(id, was.at, was.paused, false);
+            if (cut_track == id) cut_load();
+            break;
+        }
         marks->put(path, {});
         if (current == id) current = -1;
         if (cut_track == id) cut_show(-1);
         list.remove(id);
-        return after_list(after);
+        done++;
     }
-    say(L"Could not delete " + file_name(path));
-    if (was.at >= 0) play(id, was.at, was.paused, false);
-    cut_load();
-    scan();
+    undone = {};
+    if (done) edited();
+    after_list(after);
+    show();
+    if (!failed.empty()) say(L"Could not delete " + file_name(failed));
 }
 
 // ---- menus and dialogs
@@ -780,11 +938,66 @@ static Str pick(HWND owner, bool folder, bool save, const Str& start) {
     return result;
 }
 
+// "Add to Wasabi": to the list and the queue; nothing starts to play by itself.
+void App::add_from_explorer(const std::vector<Str>& paths) {
+    std::vector<Str> fresh;
+    auto look_up = [&](const Str& path) {
+        for (TrackId id : list.tracks) if (same(list.at(id).path, path)) return id;
+        return -1;
+    };
+    for (auto& path : paths) if (is_folder(path) || (is_audio(path) && look_up(path) < 0)) fresh.push_back(path);
+    if (!fresh.empty()) add_files(fresh);
+    std::vector<TrackId> ids;
+    for (auto& path : paths) {
+        TrackId id = look_up(path);
+        if (id >= 0 && std::find(list.queue.begin(), list.queue.end(), id) == list.queue.end()) ids.push_back(id);
+    }
+    if (ids.empty()) return;
+    if (!playing && list.queue.empty()) select(ids[0]), ids.erase(ids.begin());  // Play starts with this one
+    list.queue.insert(list.queue.end(), ids.begin(), ids.end());
+    plan_next();
+    dirty_all();
+    say(paths.size() == 1 ? L"Added " + file_name(paths[0]) : L"Added " + std::to_wstring(paths.size()) + L" files");
+}
+
+static std::vector<Str> pick_files(HWND owner, const Str& start) {
+    std::vector<Str> out;
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return out;
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST);
+    COMDLG_FILTERSPEC kinds[] = {{L"Audio files", L"*.wav;*.mp3;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.aif;*.aiff"}};
+    dialog->SetFileTypes(1, kinds);
+    IShellItem* item = nullptr;
+    if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
+        dialog->SetFolder(item);
+        item->Release();
+    }
+    IShellItemArray* items = nullptr;
+    if (SUCCEEDED(dialog->Show(owner)) && SUCCEEDED(dialog->GetResults(&items))) {
+        DWORD count = 0;
+        items->GetCount(&count);
+        for (DWORD i = 0; i < count; i++) {
+            wchar_t* path = nullptr;
+            if (FAILED(items->GetItemAt(i, &item))) continue;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) out.push_back(path);
+            CoTaskMemFree(path);
+            item->Release();
+        }
+        items->Release();
+    }
+    dialog->Release();
+    return out;
+}
+
 void App::list_menu() {
     TrackId id = selected();
     HMENU menu = CreatePopupMenu();
     add(menu, 1, L"Open playlist…");
     add(menu, 2, L"Save as playlist…", false, !list.tracks.empty());
+    add(menu, 8, L"Add files…\tL");
+    add(menu, 9, L"Add a folder…");
     add(menu, 3, L"Recordings folder", same(list.folder, out));
     add_line(menu);
     add(menu, 4, L"Play selected next\tQ", false, id >= 0);
@@ -795,6 +1008,7 @@ void App::list_menu() {
     add(order, 10, L"By name", kept && set.sort == L"name");
     add(order, 11, L"By date, newest first", kept && set.sort == L"date");
     add(order, 12, L"By artist and title", kept && set.sort == L"title");
+    add(order, 16, L"By album and track", kept && set.sort == L"album");
     add(order, 13, L"By folder", kept && set.sort == L"path");
     add_line(order);
     add(order, 14, L"The other way round", kept && set.reverse);
@@ -808,6 +1022,10 @@ void App::list_menu() {
     if (choice >= 10) return sort_list(choice - 10);
     switch (choice) {
         case 6: return drop_missing();
+        case 8: return add_files(pick_files(window, start));
+        case 9:
+            path = pick(window, true, false, start);
+            return path.empty() ? void() : add_files({path});
         case 7:
             set.subfolders = list.deep = !set.subfolders;
             if (kept) run(B_REFRESH);
@@ -815,8 +1033,7 @@ void App::list_menu() {
         case 1:
             path = pick(window, false, false, start);
             if (path.empty()) return;
-            if (!list.load_m3u(path, error)) return say(L"Cannot open the playlist: " + error);
-            set.list_file = list.file;
+            if (!open_list(path)) return;
             SetWindowTextW(find_box, L"");
             return after_list();
         case 2:
@@ -824,6 +1041,7 @@ void App::list_menu() {
             if (path.empty()) return;
             if (!list.save_m3u(path, error)) return say(L"Not saved: " + error);
             set.list_file = list.file;
+            set.own_list = false;
             after_list();
             return say(L"Saved " + file_name(path));
         case 3: return open_folder(out);
@@ -834,38 +1052,39 @@ void App::list_menu() {
 void App::row_menu() {
     TrackId id = selected();
     if (id < 0) return;
+    auto ids = picks();
+    bool one = ids.size() == 1, whole = view.size() == list.tracks.size();
     HMENU menu = CreatePopupMenu();
     add(menu, 1, L"Play\tEnter");
-    add(menu, 2, L"Play next\tQ");
+    add(menu, 2, one ? L"Play next\tQ" : L"Play these next\tQ");
     add_line(menu);
-    add(menu, 3, L"Rename\tF2");
-    add(menu, 4, L"Delete\tDel");
-    if (list.folder.empty()) {
-        add(menu, 5, L"Take off this list");
-        add(menu, 6, L"Move up", false, chosen > 0 && view.size() == list.tracks.size());
-        add(menu, 7, L"Move down", false, chosen + 1 < int(view.size()) && view.size() == list.tracks.size());
+    add(menu, 5, L"Take off this list\tCtrl+Del");
+    if (one) {
+        add(menu, 6, L"Move up", false, chosen > 0 && whole);
+        add(menu, 7, L"Move down", false, chosen + 1 < int(view.size()) && whole);
     }
-    add(menu, 8, L"Show in Explorer");
+    add(menu, 9, L"Select all\tCtrl+A");
+    add(menu, 10, L"Undo the last change to the list\tCtrl+Z", false, undone.there);
+    add_line(menu);
+    if (one) add(menu, 3, L"Rename the file\tF2");
+    add(menu, 4, one ? L"Delete the file\tDel" : L"Delete these files\tDel");
+    if (one) add(menu, 8, L"Show in Explorer");
     POINT p;
     GetCursorPos(&p);
     int choice = popup(window, menu, p.x, p.y);
     if (choice == 1) play(id);
-    else if (choice == 2) key('Q', false);
+    else if (choice == 2) toggle_queue(ids);
     else if (choice == 3) rename();
     else if (choice == 4) erase();
-    else if (choice == 5) {
-        if (current == id && playing) halt();
-        if (current == id) current = -1;
-        if (cut_track == id) cut_show(-1);
-        list.remove(id);
-        after_list();
-    } else if (choice == 6 || choice == 7) {
-        list.move(id, chosen + (choice == 6 ? -1 : 1));
-        after_list(id);
+    else if (choice == 5) take_off();
+    else if (choice == 6 || choice == 7) {
+        drop_row = choice == 6 ? chosen - 1 : chosen + 2;
+        drop_rows();
     } else if (choice == 8) {
         Str args = L"/select,\"" + list.at(id).path + L"\"";
         ShellExecuteW(window, nullptr, L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-    }
+    } else if (choice == 9) choose_all();
+    else if (choice == 10) undo();
 }
 void App::main_menu() {
     auto mics = microphones(), outs = speakers();
@@ -878,12 +1097,13 @@ void App::main_menu() {
     add_menu(menu, m, L"Microphone");
     add_menu(menu, o, L"Play on");
     add_menu(menu, k, L"Record from any program");
-    add(menu, 1, L"Media keys work in any program", set.media_keys);
+    add(menu, 1, L"Media keys and Windows media controls", set.media_keys);
     add(menu, 2, L"Even out loudness (ReplayGain)", set.replaygain);
     add_line(menu);
     add(menu, 7, L"Stop after this track\tCtrl+V", stop_after, playing);
     add(menu, 8, L"Go to a time…\tCtrl+J", false, playing);
     add(menu, 9, L"Show the time left", set.remaining);
+    add(menu, 10, L"Fade out when pausing or stopping", set.fade);
     add_line(menu);
     add(menu, 3, L"Bookmark\tN");
     add(menu, 4, L"Equalizer\tE", set.eq_open);
@@ -904,6 +1124,7 @@ void App::main_menu() {
         mic->ask(set.mic);
     } else if (choice == 1) {
         set.media_keys = !set.media_keys;
+        name_window();
         if (set_media_keys(window, set.media_keys) < 4 && set.media_keys) say(L"Another program uses some of the media keys");
     } else if (choice == 2) {
         set.replaygain = !set.replaygain;
@@ -916,6 +1137,7 @@ void App::main_menu() {
     else if (choice == 7) toggle_stop_after();
     else if (choice == 8) jump_box();
     else if (choice == 9) set.remaining = !set.remaining, dirty_live();
+    else if (choice == 10) set.fade = !set.fade, send_sound();
 }
 
 // ---- window
@@ -928,6 +1150,11 @@ void App::say(const Str& text) {
 void App::name_window() {  // seen in the taskbar
     Str name = recorder ? L"Recording" : playing ? list.at(current).label() + L" - Wasabi" : L"Wasabi";
     if (name != caption) SetWindowTextW(window, (caption = name).c_str());
+    if (set.media_keys) {
+        const Track& t = list.at(playing || current >= 0 ? current : -1);
+        MediaState state = recorder || current < 0 || (!playing && resume >= 0) ? MediaState::Off : !playing ? MediaState::Stopped : live() ? MediaState::Playing : MediaState::Paused;
+        media_state(window, state, t.tags.title.empty() ? t.stem() : t.tags.title, t.tags.artist, t.tags.album);
+    } else media_state(window, MediaState::Off, L"", L"", L"");
     if (taskbar >= 0 && taskbar != live()) taskbar_buttons(window, taskbar = live(), false);
 }
 void App::show() {
@@ -998,7 +1225,7 @@ void App::hover(float x, float y) {
         L"Next (B)", L"Record, or stop and save (R)", L"Play in random order", L"Repeat: off, all, one", L"Cut out a clip", L"Playlist (Ctrl+F finds)",
         L"Equalizer on or off", L"All levels to 0", L"Choose or save a sound", L"Zoom out (-)", L"Zoom in (+)", L"Show the marked section",
         L"Show the whole file", L"Remove the marks (Esc)", L"Make saved clips as loud as possible", L"Save without the marked section (Ctrl+X)",
-        L"Save the marked section (S)", L"Open a folder (Ctrl+O)", L"Read the list again", L"Sort by name, date, title or folder", L"Playlists, queue and sorting"};
+        L"Save the marked section (S)", L"Open a folder (Ctrl+O)", L"Read the list again", L"Sort by name, date, title, album or folder", L"Playlists, queue and sorting"};
     Spotted now = pressed ? Spotted{} : spot(x, y);
     if (now.on == tip_for.on && now.i == tip_for.i) return;
     tip_for = now;
@@ -1077,12 +1304,12 @@ void App::run(ButtonId id) {
         case B_REFRESH: {
             if (!list.folder.empty()) return open_folder(list.folder);
             Str error;
-            if (!list.file.empty() && !list.load_m3u(Str(list.file), error)) return say(L"Cannot open the playlist: " + error);
+            if (!list.file.empty() && !set.own_list && !list.load_m3u(Str(list.file), error)) return say(L"Cannot open the playlist: " + error);
             return after_list();
         }
         case B_SORT:
             if (list.folder.empty()) return say(L"A playlist keeps its own order. LIST can sort it once");
-            return sort_list(set.sort == L"name" ? 1 : set.sort == L"date" ? 2 : set.sort == L"title" ? 3 : 0);
+            return sort_list(set.sort == L"name" ? 1 : set.sort == L"date" ? 2 : set.sort == L"title" ? 6 : set.sort == L"album" ? 3 : 0);
         case B_LIST: return list_menu();
         default: return;
     }
@@ -1103,6 +1330,9 @@ void App::key(WPARAM code, bool repeated) {
         switch (code) {
             case 'T': return key(1000, false);
             case 'F': return find();
+            case 'A': return choose_all();
+            case 'Z': return undo();
+            case VK_DELETE: return take_off();
             case 'J': return jump_box();
             case 'V': return toggle_stop_after();
             case 'O': return run(B_BROWSE);
@@ -1126,6 +1356,7 @@ void App::key(WPARAM code, bool repeated) {
         case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: {
             int delta = code == VK_UP ? -1 : code == VK_DOWN ? 1 : code == VK_PRIOR ? -10 : 10;
             if (view.empty()) return;
+            if (fine) return choose_to(chosen + delta);
             choose(chosen < 0 ? 0 : std::clamp(chosen + delta, 0, int(view.size()) - 1));
             return cut_follow();
         }
@@ -1145,6 +1376,7 @@ void App::key(WPARAM code, bool repeated) {
         case 'S': return save(false);
         case 'K': return run(B_SKINS);
         case 'J': case VK_F3: return find();
+        case 'L': return add_files(pick_files(window, list.folder.empty() ? out : list.folder));
         case 'E': return run(B_EQ);
         case 'N': return bookmark();
         case VK_OEM_COMMA: return go_bookmark(-1);
@@ -1156,7 +1388,7 @@ void App::key(WPARAM code, bool repeated) {
         case VK_RETURN: return play(selected());
         case VK_F2: return rename();
         case VK_DELETE: return erase();
-        case 'Q': return toggle_queue(selected());
+        case 'Q': return toggle_queue(picks());
     }
 }
 
@@ -1199,7 +1431,15 @@ static void press(App& a, float x, float y, bool twice) {
         case On::Seek: if (!a.playing || a.list.at(a.current).seconds <= 0) a.pressed = false; break;
         case On::Rows: {
             int i = a.top_row + int((y - a.rows_area().y - a.skin().rows.pad) * a.scale) / a.row_height();
-            if (!a.view.empty()) a.choose(std::clamp(i, 0, int(a.view.size()) - 1));
+            bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+            a.grab = {a.u(x), a.u(y)};
+            a.pick_one = false;
+            if (a.view.empty()) break;
+            i = std::clamp(i, 0, int(a.view.size()) - 1);
+            if (shift) a.choose_to(i);
+            else if (ctrl) a.choose_also(i);
+            else if (a.is_picked(a.view[i])) a.pick_one = true, a.chosen = i, a.dirty(a.rows_area());
+            else a.choose(i);
             a.cut_follow();
             break;
         }
@@ -1243,7 +1483,7 @@ static void motion(App& a, float x, float y) {
         }
         case On::Volume: a.set_volume(int(std::round(along(s.volume) * 100))); break;
         case On::Gain: a.mic->ask(a.set.mic, int(std::round(along(s.gain) * 100))); break;
-        case On::Seek: a.drag_seconds = along(s.seek) * a.list.at(a.current).seconds; a.dirty_slider(s.seek); break;
+        case On::Seek: a.drag_seconds = along(s.seek) * a.list.at(a.current).seconds; a.dirty_slider(s.seek); a.dirty(a.clock_area()); break;
         case On::Fader: {
             float up = 1 - 2 * std::clamp((y - a.top(Panel::Eq) - EQ_TOP) / EQ_TALL, 0.f, 1.f);
             int value = int(std::round(up * (a.held.i > BANDS ? 100 : EQ_MOST)));
@@ -1252,6 +1492,16 @@ static void motion(App& a, float x, float y) {
             break;
         }
         case On::Wave: a.wave_motion(x); break;
+        case On::Rows: {
+            if (a.view.empty() || (a.drop_row < 0 && std::abs(a.u(y) - a.grab.y) < a.u(6))) break;
+            Box area = a.rows_area();
+            if (y < area.y) a.scroll(-1);
+            else if (y > area.y + area.h) a.scroll(1);
+            int tall = a.row_height(), row = a.top_row + int(std::floor(((y - area.y - s.rows.pad) * a.scale + tall / 2.f) / tall));
+            row = std::clamp(row, a.top_row, std::min(int(a.view.size()), a.top_row + a.room()));
+            if (row != a.drop_row) a.drop_row = row, a.dirty(area);
+            break;
+        }
         default: break;
     }
 }
@@ -1267,6 +1517,7 @@ static void let_go(App& a, float x, float y) {
         return a.seek(at);
     }
     if (was.on == On::Wave) return a.wave_release(x);
+    if (was.on == On::Rows) return a.drop_row >= 0 ? a.drop_rows() : a.pick_one ? a.choose(a.chosen) : void();
     if (was.on != On::Button && was.on != On::SkinChip) return;
     Spotted now = a.spot(x, y);
     if (was.on == On::Button) a.dirty(ButtonId(was.i));
@@ -1323,6 +1574,8 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 dirty_live();
             } else if (w == T_FILES) {
                 KillTimer(window, w);
+                if (!waiting_add.empty()) add_from_explorer(std::move(waiting_add));
+                waiting_add.clear();
                 open_files(std::move(waiting));
                 waiting.clear();
             }
@@ -1335,7 +1588,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         }
         case WM_MOUSEMOVE: motion(*this, x, y); hover(x, y); return 0;
         case WM_LBUTTONUP: let_go(*this, x, y); return 0;
-        case WM_CAPTURECHANGED: if (HWND(l) != window && pressed) { pressed = false; drag_seconds = NONE; wave_grab = 0; dirty_all(); } return 0;
+        case WM_CAPTURECHANGED: if (HWND(l) != window && pressed) { pressed = false; drag_seconds = NONE; wave_grab = 0; drop_row = -1; dirty_all(); } return 0;
         case WM_RBUTTONUP:
             if (spot(x, y).on == On::Rows) {
                 press(*this, x, y, false);
@@ -1367,12 +1620,18 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_KEYDOWN: key(w, l & (1 << 30)); return 0;
-        case WM_HOTKEY:
+        case WM_MEDIA: case WM_HOTKEY: {
+            // One press of a key can come both ways
+            int number = int(w) + (m == WM_MEDIA ? 100 : 0);
+            bool twice = w != HOTKEY_RECORD && media_key && std::abs(media_key - number) == 100 && GetTickCount64() - media_time < 300;
+            media_key = twice ? 0 : number, media_time = GetTickCount64();
+            if (twice || (m == WM_MEDIA && ((l == 1 && live()) || (l == 2 && !live())))) return 0;
             if (w == HOTKEY_RECORD) {
                 show_window();
                 record();
             } else key(w == HOTKEY_PLAY ? VK_MEDIA_PLAY_PAUSE : w == HOTKEY_STOP ? VK_MEDIA_STOP : w == HOTKEY_PREV ? VK_MEDIA_PREV_TRACK : VK_MEDIA_NEXT_TRACK, false);
             return 0;
+        }
         case WM_COMMAND:
             if (HIWORD(w) == TASKBAR_CLICK) return handle(WM_HOTKEY, LOWORD(w), 0);
             if (HIWORD(w) == EN_CHANGE && HWND(l) == find_box) refilter(), dirty_all();
@@ -1396,16 +1655,18 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             auto paths = dropped_files(reinterpret_cast<void*>(w));
             bool onto_list = open(Panel::Playlist) && p.y / scale > top(Panel::Playlist);
             if (!onto_list || (paths.size() == 1 && is_list(paths[0]))) open_files(std::move(paths));
-            else {
-                list.add_all(paths);
-                set.list_file.clear();
-                after_list();
-            }
+            else add_files(paths);
             return 0;
         }
         case WM_COPYDATA: {
             std::vector<Str> paths;
-            if (!received_files(l, paths)) return FALSE;
+            bool only_add = false;
+            if (!received_files(l, paths, &only_add)) return FALSE;
+            if (only_add) {
+                waiting_add.insert(waiting_add.end(), paths.begin(), paths.end());
+                SetTimer(window, T_FILES, 300, nullptr);
+                return TRUE;
+            }
             if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
             SetForegroundWindow(window);
             // Explorer starts the program once for each selected file, so wait a moment for the rest
@@ -1439,6 +1700,8 @@ void App::close() {
     TrackId last = resume >= 0 ? resume : current;
     set.last_file = last >= 0 ? list.at(last).path : L"";
     set.last_at = int(std::clamp(resume >= 0 ? resume_at : playing ? player->seconds() : 0.0, 0.0, 2e6) * 1000);
+    keep_lists();
+    media_state(window, MediaState::Off, L"", L"", L"");
     if (recorder) recorder->stop();
     recorder.reset();
     halt(true);
@@ -1499,8 +1762,15 @@ bool App::start(HINSTANCE module) {
     send_sound();
     resize(set.x, set.y);
     Str error;
-    if (!set.list_file.empty() && list.load_m3u(set.list_file, error)) after_list();
+    if (set.own_list && list.load_m3u(data + L"\\list.m3u8", error)) {
+        list.file = set.list_file;
+        after_list();
+    } else if (set.own_list = false; !set.list_file.empty() && list.load_m3u(set.list_file, error)) after_list();
     else open_folder(!set.folder.empty() && is_folder(set.folder) ? set.folder : out);
+    if (Playlist queued; GetFileAttributesW((data + L"\\queue.m3u8").c_str()) != INVALID_FILE_ATTRIBUTES && queued.load_m3u(data + L"\\queue.m3u8", error))
+        for (TrackId one : queued.tracks)
+            for (TrackId id : list.tracks)
+                if (same(list.at(id).path, queued.at(one).path)) { list.queue.push_back(id); break; }
     for (TrackId id : list.tracks)
         if (!set.last_file.empty() && same(list.at(id).path, set.last_file)) current = resume = id, resume_at = set.last_at / 1000.0;
     if (resume >= 0) select(resume);
@@ -1532,14 +1802,15 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     it.data = Str(text, got) + (testing ? L"" : L"\\Workstation");
     CreateDirectoryW(it.data.c_str(), nullptr);
     auto files = command_line_files();
+    bool only_add = wcsstr(line, L"--add ") == line;
     if (!testing && !first_instance(L"Workstation.Wasabi")) {
-        if (send_to_first(CLASS, files)) return 0;
+        if (send_to_first(CLASS, files, only_add)) return 0;
         if (!first_instance(L"Workstation.Wasabi")) return 1;  // it hangs; otherwise it has just ended, so go on
     }
     it.out = recordings_dir(folder_of(folder_of(folder_of(exe))) + L"\\.env");
     app = &it;
     if (!it.start(module)) return 1;
-    if (!files.empty()) it.open_files(files);
+    if (!files.empty()) only_add ? it.add_from_explorer(files) : it.open_files(files);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         TranslateMessage(&m);

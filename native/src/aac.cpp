@@ -482,7 +482,7 @@ struct Other final : Base {  // Media Foundation's own reader
         Com<IMFMediaType> want, got;
         const DWORD audio = DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
         if (FAILED(media.stream(part.p, &file)) || FAILED(file->QueryInterface(IID_IMFAttributes, reinterpret_cast<void**>(&about)))) return false;
-        about->SetString(MF_BYTESTREAM_CONTENT_TYPE, L"audio/mp4");
+        about->SetString(MF_BYTESTREAM_CONTENT_TYPE, plan.mp4 ? L"audio/mp4" : L"audio/x-ms-wma");
         if (FAILED(media.reader(file.p, nullptr, &reader)) || FAILED(media.media_type(&want))) return false;
         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -514,13 +514,21 @@ struct Other final : Base {  // Media Foundation's own reader
     bool seek(long long to) override {
         to += skip;
         if (to >= place && to - place < left) return trim(to - place), place = to, true;
-        PROPVARIANT time{};
-        time.vt = VT_I8, time.hVal.QuadPart = LONGLONG(double(std::max(0ll, to - 4 * 2048)) * 1e7 / rate);
-        drop();
-        if (FAILED(reader->SetCurrentPosition(GUID_NULL, time))) return true;  // past the end
-        long long at = 0;
-        place = to;
-        while (next(&at) && at + left <= to) {}
+        long long at = 0, early = plan.mp4 ? 4 * 2048 : rate * 3 / 2;
+        for (int tries = 0; tries < 4; tries++, early *= 3) {  // WMA can land behind the place asked for
+            PROPVARIANT time{};
+            time.vt = VT_I8, time.hVal.QuadPart = LONGLONG(double(std::max(0ll, to - early)) * 1e7 / rate);
+            drop();
+            if (FAILED(reader->SetCurrentPosition(GUID_NULL, time))) return true;  // past the end
+            place = to;
+            if (!next(&at)) return true;
+            if (!plan.mp4) at = (at + 255) / 256 * 256;  // its times are cut to whole ms; its blocks are 256 frames or a multiple
+            if (at <= to || to <= early) break;
+        }
+        while (at + left <= to) {
+            at += left;
+            if (!next()) return true;
+        }
         trim(to - at);
         return true;
     }
@@ -544,6 +552,39 @@ std::unique_ptr<Raw> open_aac(const Str& path) {
     if (!plan.mp4 || plan.damaged || !plan.other) return nullptr;  // the reader can wait for ever for the missing part of a file
     plan.sizes = {}, plan.places = {};
     return try_open<Other>(path, std::move(plan));
+}
+
+std::unique_ptr<Raw> open_wma(const Str& path) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, load_media, nullptr, nullptr);
+    double seconds = wma_seconds(path);
+    if (!media.ready || seconds <= 0) return nullptr;
+    Layout plan;
+    plan.scale = 1000, plan.total = llround(seconds * 1000);
+    return try_open<Other>(path, std::move(plan));
+}
+
+double wma_seconds(const Str& path) {  // the file properties object says it: play time less what is only for buffering
+    static const unsigned char PROPERTIES[] = {0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0, 0xC0, 0x0C, 0x20, 0x53, 0x65};
+    FILE* f = open_file(path);
+    if (!f) return -1;
+    unsigned char h[80];
+    double seconds = -1;
+    long long at = 30;
+    for (int i = 0; i < 100 && seconds < 0 && !_fseeki64(f, at, SEEK_SET) && fread(h, 1, sizeof h, f) == sizeof h; i++) {
+        unsigned long long size, time, early = 0;
+        memcpy(&size, h + 16, 8), memcpy(&time, h + 64, 8);
+        if (!memcmp(h, PROPERTIES, 16)) {
+            unsigned char more[8];
+            if (_fseeki64(f, at + 80, SEEK_SET) || fread(more, 1, 8, f) != 8) break;
+            memcpy(&early, more, 8);
+            seconds = std::max(0., double(time) / 1e7 - double(early) / 1e3);
+        }
+        if (size < 24 || size > 1 << 28) break;
+        at += static_cast<long long>(size);
+    }
+    fclose(f);
+    return seconds > 1e6 ? -1 : seconds;
 }
 
 double aac_seconds(const Str& path) {

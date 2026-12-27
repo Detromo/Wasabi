@@ -17,13 +17,19 @@ constexpr unsigned TASKBAR_CLICK = 0x1800;
 unsigned taskbar_message();                             // Windows sends it when the taskbar button exists: then call this
 void taskbar_buttons(void* window, bool playing, bool fresh);  // fresh: the first time for this taskbar button
 
+// The song in Windows' volume flyout and on the lock screen. Its buttons arrive as WM_MEDIA: wparam a HotkeyId,
+// lparam 1 for play, 2 for pause, else 0.
+constexpr unsigned WM_MEDIA = 0x8005;                   // WM_APP + 5
+enum class MediaState { Off, Playing, Paused, Stopped };
+void media_state(void* window, MediaState, const Str& title, const Str& artist, const Str& album);
+
 void accept_drops(void* window);                        // then WM_DROPFILES arrives in the window
 std::vector<Str> dropped_files(void* drop);             // for WM_DROPFILES; releases it
 
 // One running copy per Windows user. The first gets files of later ones as WM_COPYDATA.
 bool first_instance(const wchar_t* name);               // keeps a mutex until the program ends
-bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths);  // absolute; empty: just show it
-bool received_files(long long lparam, std::vector<Str>& paths);  // for WM_COPYDATA; false if it is not ours or damaged
+bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, bool add = false);  // absolute; empty: just show it. add: to the list, without playing
+bool received_files(long long lparam, std::vector<Str>& paths, bool* add = nullptr);  // for WM_COPYDATA; false if it is not ours or damaged
 std::vector<Str> command_line_files();                  // absolute paths
 
 class MicLevel {  // the microphone's level and mute in Windows; calls are made on its own sleeping thread

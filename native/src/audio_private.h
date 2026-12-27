@@ -15,6 +15,8 @@ struct Raw {  // one open file, in its own sample rate and channels
 FILE* open_file(const Str& path);
 std::unique_ptr<Raw> open_aac(const Str& path);
 double aac_seconds(const Str& path);  // from the headers, without Media Foundation; -1 if unreadable
+std::unique_ptr<Raw> open_wma(const Str& path);
+double wma_seconds(const Str& path);
 bool aac_missing();                   // true if the last failure was Windows lacking Media Foundation
 
 extern "C" {  // miniaudio.c

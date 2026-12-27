@@ -148,7 +148,7 @@ Str Track::label() const {
 
 bool is_audio(const Str& path) {
     const wchar_t* ending = path.c_str() + dot_at(path);
-    for (const wchar_t* one : {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac"})
+    for (const wchar_t* one : {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff"})
         if (!_wcsicmp(ending, one)) return true;
     return false;
 }
@@ -477,7 +477,7 @@ static const struct Field {
     FIELD(shuffle, BOOL, 0, 0, nullptr),
     FIELD(repeat, TEXT, 0, 0, L"|off|all|one|"),
     FIELD(on_top, BOOL, 0, 0, nullptr),
-    FIELD(sort, TEXT, 0, 0, L"|name|date|title|path|"),
+    FIELD(sort, TEXT, 0, 0, L"|name|date|title|album|path|"),
     FIELD(visual, TEXT, 0, 0, L"|spectrum|scope|off|"),
     FIELD(playlist, BOOL, 0, 0, nullptr),
     FIELD(list_height, INT, 100, 2999, nullptr),
@@ -498,6 +498,8 @@ static const struct Field {
     FIELD(list_file, TEXT, 0, 0, nullptr),
     FIELD(last_file, TEXT, 0, 0, nullptr),
     FIELD(last_at, INT, 0, INT_MAX, nullptr),
+    FIELD(own_list, BOOL, 0, 0, nullptr),
+    FIELD(fade, BOOL, 0, 0, nullptr),
     FIELD(remaining, BOOL, 0, 0, nullptr),
     FIELD(subfolders, BOOL, 0, 0, nullptr),
     FIELD(reverse, BOOL, 0, 0, nullptr),
@@ -756,6 +758,11 @@ static void sort_tracks(std::vector<TrackId>& ids, const std::vector<Track>& all
     for (TrackId id : ids) {
         const Track& t = all[size_t(id)];
         Str text = casefold(how == L"title" ? t.label() : how == L"path" ? t.path : t.name());
+        if (how == L"album") {  // the folder keeps discs, and albums that share a name, apart
+            wchar_t number[16];
+            swprintf(number, 16, L"\1%06d\1", std::clamp(t.tags.number, 0, 999999));
+            text = (t.tags.album.empty() ? Str(1, wchar_t(0xFFFF)) : casefold(t.tags.album)) + L"\1" + casefold(t.path.substr(0, name_at(t.path))) + number + text;
+        }
         if (how == L"path") std::replace(text.begin(), text.end(), L'\\', L'\1');  // a folder's files stay together
         keys.push_back({std::move(text), how == L"date" ? t.modified : 0, id});
     }
@@ -890,14 +897,34 @@ void Playlist::move(TrackId id, int to) {
     tracks.insert(tracks.begin() + std::clamp(to, 0, int(tracks.size())), id);
 }
 
+void Playlist::move_all(const std::vector<TrackId>& ids, int before) {
+    std::vector<char> moving(all.size());
+    for (TrackId id : ids) moving[size_t(id)] = 1;
+    before = std::clamp(before, 0, int(tracks.size()));
+    std::vector<TrackId> now;
+    for (int i = 0; i <= int(tracks.size()); i++) {
+        if (i == before) {
+            for (TrackId id : tracks) if (moving[size_t(id)]) now.push_back(id);
+        }
+        if (i < int(tracks.size()) && !moving[size_t(tracks[size_t(i)])]) now.push_back(tracks[size_t(i)]);
+    }
+    tracks = std::move(now);
+    folder.clear();
+}
+
 std::vector<TrackId> Playlist::find(const Str& text) const {
+    std::vector<Str> words;
     Str wanted = casefold(text);
-    if (wanted.empty()) return tracks;
+    for (size_t at = 0, end; at < wanted.size(); at = end + 1) {
+        end = std::min(wanted.find(L' ', at), wanted.size());
+        if (end > at) words.push_back(wanted.substr(at, end - at));
+    }
+    if (words.empty()) return tracks;
     std::vector<TrackId> out;
     for (TrackId id : tracks) {
         const Track& t = all[size_t(id)];
-        auto has = [&](const Str& one) { return casefold(one).find(wanted) != Str::npos; };
-        if (has(t.name()) || has(t.tags.title) || has(t.tags.artist)) out.push_back(id);
+        Str where = casefold(t.name() + L"\n" + t.tags.title + L"\n" + t.tags.artist + L"\n" + t.tags.album);
+        if (std::all_of(words.begin(), words.end(), [&](const Str& one) { return where.find(one) != Str::npos; })) out.push_back(id);
     }
     return out;
 }
@@ -1027,16 +1054,21 @@ bool Playlist::load_m3u(const Str& path, Str& error) {
     return true;
 }
 
-bool Playlist::save_m3u(const Str& path, Str& error) {
+bool Playlist::write_m3u(const Str& path, const std::vector<TrackId>& ids, Str& error) const {
     Str target = full_path(path), parent = target.substr(0, name_at(target)), out = L"#EXTM3U\r\n";
     error.clear();
-    for (TrackId id : tracks) {
+    for (TrackId id : ids) {
         const Track& t = all[size_t(id)];
         out += L"#EXTINF:" + std::to_wstring(t.seconds > 0 && t.seconds < 1e9 ? int(t.seconds + 0.5) : -1) + L"," + t.label() + L"\r\n";
         out += short_path(t.path, parent) + L"\r\n";
     }
     if (!write_file(target, utf8(out))) return error = L"Cannot save the playlist: " + system_text(GetLastError()), false;
-    file = target;
+    return true;
+}
+
+bool Playlist::save_m3u(const Str& path, Str& error) {
+    if (!write_m3u(path, tracks, error)) return false;
+    file = full_path(path);
     folder.clear();
     return true;
 }

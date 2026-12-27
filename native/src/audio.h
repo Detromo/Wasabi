@@ -17,7 +17,7 @@ enum AudioEvent {
     AUDIO_WAVE,      // the waveform has news
 };
 
-// Any supported file as 16-bit or float frames at RATE. wav/mp3/flac/ogg: miniaudio; m4a/aac: Media Foundation,
+// Any supported file as 16-bit or float frames at RATE. wav/aiff/mp3/flac/ogg: miniaudio; m4a/aac/wma: Media Foundation,
 // loaded only when such a file is opened.
 class Decoder {
 public:
@@ -34,6 +34,7 @@ struct Sound {  // everything that can change while playing; copied in, so no lo
     double speed = 1;            // same pitch
     int bands[10] = {};          // dB; all 0 when the equalizer is off
     int preamp = 0, balance = 0; // dB; -100..100
+    bool fade = false;           // pause and stop fade out over 0.2 s
 };
 struct Source {
     int token = 0;               // the caller's name for this playback, comes back in events

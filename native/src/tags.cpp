@@ -418,6 +418,63 @@ void wav(File& file, uint64_t at, Result& r) {
     }
 }
 
+// ---------------------------------------------------------------- AIFF and WMA
+
+void aiff(File& file, uint64_t at, Result& r) {
+    Byte head[8];
+    for (at += 12; file.get(at, head, 8);) {
+        uint64_t body = at + 8, size = big(head + 4), end = std::min(body + size, file.size);
+        bool name = !memcmp(head, "NAME", 4), author = !memcmp(head, "AUTH", 4);
+        if (!memcmp(head, "ID3 ", 4)) id3v2(file, body, end, r);
+        else if (name || author) {
+            std::string data(size_t(std::min<uint64_t>(end - body, 1000)), 0);
+            if (file.get(body, data.data(), data.size()))
+                r.text(name ? r.tags.title : r.tags.artist, guess(reinterpret_cast<Byte*>(data.data()), strnlen(data.data(), data.size())));
+        }
+        at = body + size + (size & 1);
+    }
+}
+
+void wma(File& file, Result& r) {
+    static const Byte SHORT[] = {0x33, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0, 0xAA, 0, 0x62, 0xCE, 0x6C};
+    static const Byte LONG[] = {0x40, 0xA4, 0xD0, 0xD2, 0x07, 0xE3, 0xD2, 0x11, 0x97, 0xF0, 0, 0xA0, 0xC9, 0x5E, 0xA8, 0x50};
+    auto text = [&](uint64_t from, size_t size) {
+        std::string data(std::min<size_t>(size, 4000) & ~size_t(1), 0);
+        return file.get(from, data.data(), data.size()) ? utf16(reinterpret_cast<Byte*>(data.data()), data.size(), false) : Str();
+    };
+    auto two = [](const Byte* b) { return size_t(b[0] | b[1] << 8); };
+    Byte head[34];
+    if (!file.get(16, head, 8)) return;
+    uint64_t end = std::min<uint64_t>(little(head) | uint64_t(little(head + 4)) << 32, file.size);
+    for (uint64_t at = 30; at + 24 <= end && file.get(at, head, 24);) {
+        uint64_t size = little(head + 16) | uint64_t(little(head + 20)) << 32, stop = at + size;
+        if (size < 24 || size > end - at) return;
+        if (!memcmp(head, SHORT, 16) && file.get(at + 24, head + 24, 10)) {
+            size_t title = two(head + 24), artist = two(head + 26);
+            r.text(r.tags.title, text(at + 34, title));
+            r.text(r.tags.artist, text(at + 34 + title, artist));
+        } else if (!memcmp(head, LONG, 16) && file.get(at + 24, head + 24, 2)) {
+            uint64_t place = at + 26;
+            for (size_t left = two(head + 24); left && place + 6 <= stop && file.get(place, head + 24, 2); left--) {
+                size_t length = two(head + 24);
+                Str name = text(place + 2, length);
+                place += 2 + length;
+                if (!file.get(place, head + 24, 4)) return;
+                size_t type = two(head + 24), bytes = two(head + 26);
+                Str value;
+                if (type == 0) value = text(place + 4, bytes);
+                else if (type == 3 && bytes == 4 && file.get(place + 4, head + 28, 4)) value = std::to_wstring(little(head + 28));
+                place += 4 + bytes;
+                name = name.c_str();
+                if (!_wcsicmp(name.c_str(), L"WM/AlbumTitle")) r.text(r.tags.album, value);
+                else if (!_wcsicmp(name.c_str(), L"WM/TrackNumber")) r.number(value);
+                else r.gains(name, value);
+            }
+        }
+        at = stop;
+    }
+}
+
 // ---------------------------------------------------------------- M4A
 
 struct Box {
@@ -495,6 +552,8 @@ Tags read_tags(const Str& path) {
     if (!memcmp(head, "fLaC", 4)) flac(file, at + 4, r);
     else if (!memcmp(head, "OggS", 4)) ogg(file, at, r);
     else if (!memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) wav(file, at, r);
+    else if (!memcmp(head, "FORM", 4)) aiff(file, at, r);
+    else if (!memcmp(head, "\x30\x26\xb2\x75\x8e\x66\xcf\x11", 8)) wma(file, r);
     else if (!memcmp(head + 4, "ftyp", 4)) m4a(file, r);
     else id3v1(file, r);
     return r.finish();

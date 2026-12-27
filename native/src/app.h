@@ -61,6 +61,11 @@ struct App {
     // playlist panel
     std::vector<TrackId> view;
     int chosen = -1, top_row = 0;
+    std::vector<TrackId> picked;         // several rows; sorted. The chosen row is always one of them
+    int anchor = -1;                     // where a range with Shift starts
+    int drop_row = -1;                   // rows are being dragged to before this one
+    bool pick_one = false;               // the click was on one of several: pick only it, unless it becomes a drag
+    struct Kept { std::vector<TrackId> tracks; Str folder, file, list_file; bool own = false, there = false; } undone;
     HWND find_box{}, edit{};
     HBRUSH edit_brush{};
     int edit_what = 0;  // a TrackId when renaming, -1 - fader, or EDIT_...
@@ -79,6 +84,9 @@ struct App {
     std::shared_ptr<bool> scan_quit;
     std::vector<std::thread> savers;
     std::vector<Str> waiting;  // files from Explorer, collected for a moment
+    std::vector<Str> waiting_add;  // the same, only for the list
+    ULONGLONG media_time = 0;
+    int media_key = 0;
 
     const Skin& skin() const { return art.skin(); }
     int u(float v) const { return art.px(v); }
@@ -102,7 +110,7 @@ struct App {
     void hover(float x, float y);
     void find();
     void jump_box();
-    void toggle_queue(TrackId);
+    void toggle_queue(const std::vector<TrackId>&);
     void toggle_stop_after();
 
     void play(TrackId, double at = 0, bool paused = false, bool chosen_by_user = true);
@@ -124,6 +132,7 @@ struct App {
     int volume_before = 70;
     bool live() const { return recorder ? !recorder->paused() : playing && !player->paused(); }
     double position() const { return playing ? player->seconds() : cursor; }
+    double clock_seconds() const { return recorder ? recorder->seconds() : !playing ? 0 : drag_seconds >= 0 ? drag_seconds : player->seconds(); }
 
     void record();
     void stop_recording();
@@ -137,11 +146,17 @@ struct App {
     std::vector<std::pair<Str, std::vector<int>>> own_presets() const;
     void save_preset(const Str& name, bool remove);
 
+    bool open_list(const Str&);
     void open_folder(const Str&);
     void open_files(std::vector<Str>);
     void list_menu();
     void sort_list(int how);
     void drop_missing();
+    void add_files(const std::vector<Str>&);
+    void add_from_explorer(const std::vector<Str>&);
+    void edited();      // the list is no longer what a file or folder says
+    void keep_lists();  // for the next start
+    int sort_later = -1;  // sort once more when all titles are known
     void main_menu();
     void row_menu();
     void after_list(TrackId select = -1);
@@ -152,6 +167,15 @@ struct App {
     TrackId selected() const { return chosen >= 0 && chosen < int(view.size()) ? view[chosen] : -1; }
     void select(TrackId);
     void choose(int);
+    void choose_to(int);                 // with Shift: from the anchor to here
+    void choose_also(int);               // with Ctrl: in or out
+    void choose_all();
+    bool is_picked(TrackId) const;
+    std::vector<TrackId> picks() const;  // in the order shown
+    void remember();                     // the list as it is, before a change
+    void undo();
+    void take_off();
+    void drop_rows();
     void scroll(int);
     int row_height();
     int room();

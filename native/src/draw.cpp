@@ -93,7 +93,7 @@ Box App::title_area() const {
 void App::tick() {
     if (IsIconic(window)) return;
     const Skin& s = skin();
-    int second = int(recorder ? recorder->seconds() : playing ? player->seconds() : 0);
+    int second = int(clock_seconds());
     if (recorder && live()) {
         int peak = recorder->take_peak();
         if (peak >= 32767) clipped = true;
@@ -210,7 +210,7 @@ void App::draw_button(HDC dc, ButtonId id) {
     if (id == B_RECORD && s.orbs) glyph = Glyph::Record;
     art.button(dc, b, id == B_RECORD, glyph, light, down);
     Str label = s.buttons[id].label;
-    if (id == B_SORT) label = list.folder.empty() ? L"IN ORDER" : set.sort == L"date" ? L"BY DATE" : set.sort == L"title" ? L"BY TITLE" : set.sort == L"path" ? L"BY PATH" : L"BY NAME";
+    if (id == B_SORT) label = list.folder.empty() ? L"IN ORDER" : set.sort == L"date" ? L"BY DATE" : set.sort == L"title" ? L"BY TITLE" : set.sort == L"album" ? L"BY ALBUM" : set.sort == L"path" ? L"BY PATH" : L"BY NAME";
     else if (id == B_EQ_PRESET) {
         CharUpperW((label = preset()).data());
         label = art.fit(label, b.h < 19 && !s.flat ? 8 : s.label, b.w - 6);
@@ -317,7 +317,7 @@ void App::draw_seek(HDC dc) {
 
 void App::draw_main(HDC dc) {
     const Skin& s = skin();
-    double seconds = recorder ? recorder->seconds() : playing ? player->seconds() : 0;
+    double seconds = clock_seconds();
     drawn_second = int(seconds);
     int left_over = set.remaining && playing ? int(list.at(current).seconds) - drawn_second : -1, value = left_over >= 0 ? left_over : drawn_second;
     wchar_t clock[24];
@@ -395,7 +395,7 @@ void App::draw_rows(HDC dc) {
     Str total_text = std::to_wstring(list.tracks.size()) + L" / " + long_time(all) + (part ? L"+" : L"");
     int room_for = art.measure(total_text, s.label);
     art.text(dc, W - s.head.x, y + s.head.y - 1, total_text, s.flat ? s.amber : s.text, s.label, Align::Right);
-    Str where = !list.file.empty() ? list.file : !list.folder.empty() ? list.folder : L"Files you opened";
+    Str where = !list.file.empty() ? list.file + (set.own_list ? L" (changed)" : L"") : !list.folder.empty() ? list.folder : L"Your own list";
     while (where.size() > 4 && art.measure(where, s.label) > u(W - 2 * s.head.x - 66) - room_for) where = L"…" + where.substr(where[0] == L'…' ? 4 : 3);
     art.text(dc, s.head.x + 56, y + s.head.y - 1, where, s.flat ? s.amber : s.text, s.label);
     art.text(dc, s.find_label.x, height + s.find_label.y, L"FIND", s.text, s.label);
@@ -413,8 +413,9 @@ void App::draw_rows(HDC dc) {
         TrackId id = view[i];
         const Track& t = list.at(id);
         float line = (first + (i - top_row) * tall) / scale, middle = (first + (i - top_row) * tall + tall / 2) / scale;
-        if (i == chosen) art.chosen(dc, {area.x + pad / 2, line, area.w - pad, tall / scale});
-        Color color = id == current ? WHITE : i == chosen ? RGB(0xb6, 0xff, 0xca) : s.flat ? GREEN : RGB(0x7d, 0xf2, 0xa0);
+        bool lit = i == chosen || is_picked(id);
+        if (lit) art.chosen(dc, {area.x + pad / 2, line, area.w - pad, tall / scale});
+        Color color = id == current ? WHITE : lit ? RGB(0xb6, 0xff, 0xca) : s.flat ? GREEN : RGB(0x7d, 0xf2, 0xa0);
         int number = view.size() == list.tracks.size() ? i + 1 : int(std::find(list.tracks.begin(), list.tracks.end(), id) - list.tracks.begin()) + 1;
         Str length = clock_text(t.seconds);
         auto queued = std::find(list.queue.begin(), list.queue.end(), id);
@@ -424,6 +425,7 @@ void App::draw_rows(HDC dc) {
         art.text(dc, numbers, middle, art.fit(t.label(), size, room_for_name, Face::Row), color, size, Align::Left, Face::Row);
         art.text(dc, right, middle, length, color, size, Align::Right, Face::Row);
     }
+    if (drop_row >= 0) art.rect(dc, {area.x + pad / 2, (first + (drop_row - top_row) * tall) / scale - 1, area.w - pad, 2}, s.amber);
     RestoreDC(dc, saved);
 }
 
