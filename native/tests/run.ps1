@@ -1,8 +1,12 @@
-# Tests for Wasabi that need no window and no sound device. Needs LLVM-MinGW, as build.ps1 does.
-# Builds into native\build\test; test files go to a new temp folder. Never touches Wasabi.exe.
+# Tests for Wasabi. Needs LLVM-MinGW, as build.ps1 does.
+#   -Set fast  no window and no sound device
+#   -Set slow  builds a test copy of Wasabi and drives it through its window (needs Python, an unlocked screen and a
+#              speaker), tests the file registration in a test registry key, and prints size, memory and CPU
+# Builds into native\build\test; test files go to a new temp folder. Never touches Wasabi.exe. What a stopped run left
+# behind (%TEMP%\wasabi ui *, HKCU\Software\WasabiTest-*) is removed at the start and the end.
 param([string]$Set = 'fast')
 $ErrorActionPreference = 'Stop'
-if ($Set -ne 'fast') { throw "Unknown test set '$Set'. There is only: fast" }
+if ($Set -notin 'fast', 'slow') { throw "Unknown test set '$Set'. There are: fast, slow" }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $gcc = Get-Command x86_64-w64-mingw32-clang++ -ErrorAction SilentlyContinue
 if ($gcc) { $bin = Split-Path $gcc.Source } else {
@@ -10,47 +14,93 @@ if ($gcc) { $bin = Split-Path $gcc.Source } else {
     if (-not $found) { throw 'LLVM-MinGW was not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT --scope user' }
     $bin = $found.DirectoryName
 }
+if ($Set -eq 'slow') {
+    $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $python) { throw 'Python was not found; the slow tests need it.' }
+    & $python -B "$PSScriptRoot\drive.py"  # fail now, not after the build, if there is no desktop
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+}
 $native = Split-Path $PSScriptRoot
 $src, $third, $out = "$native\src", "$native\third_party", "$native\build\test"
 New-Item -ItemType Directory -Force $out | Out-Null
 
-# One run at a time per output folder: two could mark an object built from old source as current.
-$sha = [Security.Cryptography.SHA256]::Create()
-$name = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($out.ToLowerInvariant()))).Replace('-', '')
-$lock = New-Object Threading.Mutex $false, "Global\WasabiTests-$name"
+# One run at a time: two could mark an object built from old source as current, or remove each other's test folders.
+$lock = New-Object Threading.Mutex $false, 'Global\WasabiTests'
 $wait = 300
 try {
     if (-not $lock.WaitOne(0)) {
         Write-Host "Waiting for another test run to finish (at most $wait s)"
-        if (-not $lock.WaitOne($wait * 1000)) { throw "Another Wasabi test run is still using $out after $wait s. Stop it, then run this again." }
+        if (-not $lock.WaitOne($wait * 1000)) { throw "Another Wasabi test run is still going after $wait s. Stop it, then run this again." }
     }
 } catch [Threading.AbandonedMutexException] {
     Write-Host 'An earlier test run was stopped half way; carrying on'  # the mutex is ours now; unfinished files have no key
 }
 try {
 
+function Remove-Folder([IO.DirectoryInfo]$folder) {  # a link inside is removed itself, never what it points to
+    foreach ($item in $folder.GetFileSystemInfos()) {
+        if ($item -is [IO.DirectoryInfo] -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Remove-Folder $item }
+        else { $item.Delete() }
+    }
+    $folder.Delete()
+}
+function Remove-Leftovers {  # of runs that were stopped half way; only these two names, directly in TEMP and in Software
+    $temp = [IO.DirectoryInfo][IO.Path]::GetTempPath()
+    foreach ($folder in $temp.GetDirectories('wasabi ui *')) {
+        if ($folder.Name -notlike 'wasabi ui *' -or $folder.Parent.FullName.TrimEnd('\') -ne $temp.FullName.TrimEnd('\') -or
+            $folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        try { Remove-Folder $folder } catch { Write-Host "Could not remove the old test folder $($folder.FullName)" }
+    }
+    $software = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software', $true)
+    foreach ($key in $software.GetSubKeyNames()) {
+        if ($key -notlike 'WasabiTest-*') { continue }
+        try { $software.DeleteSubKeyTree($key) } catch { Write-Host "Could not remove the old test key HKCU\Software\$key" }
+    }
+    $software.Close()
+}
 function Start-Program($exe, $arguments, [switch]$Capture) {  # every argument quoted, for paths with spaces
     $info = New-Object Diagnostics.ProcessStartInfo $exe, (($arguments | ForEach-Object { "`"$_`"" }) -join ' ')
     $info.UseShellExecute = $false
     $info.RedirectStandardError = [bool]$Capture
     [Diagnostics.Process]::Start($info)
 }
+function Test-Program($name, $exe, $arguments, $limit) {  # false if it fails or is still running after $limit s
+    $process = Start-Program $exe $arguments
+    if (-not $process.WaitForExit($limit * 1000)) {
+        $process.Kill(); $process.WaitForExit()
+        Write-Host "FAIL ${name}: still running after $limit s, so it was stopped"
+        return $false
+    }
+    if ($process.ExitCode -ne 0) { Write-Host "FAIL ${name}: exit code $($process.ExitCode)" }
+    $process.ExitCode -eq 0
+}
 function Get-Key($files) {  # changes when any input changes, whatever its date says
     ($files | ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }) -join "`n"
 }
+Remove-Leftovers
 
 $common = @((Get-Item -LiteralPath $PSCommandPath), (Get-Item -LiteralPath "$bin\clang++.exe")) + @(Get-ChildItem $third -File)
 $ours = $common + @(Get-ChildItem $src -File | Where-Object { $_.Name -ne 'miniaudio.c' }) + @(Get-Item -LiteralPath "$PSScriptRoot\check.h")
 $flags = @('-O1', '-DUNICODE', '-D_UNICODE', '-isystem', $third)
 $cpp = @('-std=c++20', '-fno-rtti', '-Wall', '-Wextra', '-Werror') + $flags
-$units = @(
-    @{ name = 'miniaudio'; compiler = 'clang.exe'; source = "$src\miniaudio.c"; flags = @('-w') + $flags; inputs = $common + @(Get-Item -LiteralPath "$src\miniaudio.c") }
-    @{ name = 'aac'; source = "$src\aac.cpp" }
-    @{ name = 'core'; source = "$src\core.cpp" }
-    @{ name = 'tags'; source = "$src\tags.cpp" }
-    @{ name = 'core_test'; source = "$PSScriptRoot\core_test.cpp" }
-    @{ name = 'audio_test'; source = "$PSScriptRoot\audio_test.cpp" }
-)
+if ($Set -eq 'fast') {
+    $units = @(
+        @{ name = 'miniaudio'; compiler = 'clang.exe'; source = "$src\miniaudio.c"; flags = @('-w') + $flags; inputs = $common + @(Get-Item -LiteralPath "$src\miniaudio.c") }
+        @{ name = 'aac'; source = "$src\aac.cpp" }
+        @{ name = 'core'; source = "$src\core.cpp" }
+        @{ name = 'tags'; source = "$src\tags.cpp" }
+        @{ name = 'core_test'; source = "$PSScriptRoot\core_test.cpp" }
+        @{ name = 'audio_test'; source = "$PSScriptRoot\audio_test.cpp" }
+    )
+    $programs = [ordered]@{ core_test = 'core_test', 'core', 'tags'; audio_test = 'audio_test', 'aac', 'miniaudio' }
+} else {
+    & "$native\build.ps1" -Out "$out\app"
+    $units = @(
+        @{ name = 'shell'; source = "$src\shell.cpp" }
+        @{ name = 'shell_test'; source = "$PSScriptRoot\shell_test.cpp" }
+    )
+    $programs = [ordered]@{ shell_test = 'shell_test', 'shell' }
+}
 $running = @()
 foreach ($u in $units) {
     if (-not $u.compiler) { $u.compiler = 'clang++.exe'; $u.flags = $cpp; $u.inputs = $ours + @(Get-Item -LiteralPath $u.source) }
@@ -69,9 +119,8 @@ foreach ($r in $running) {
 }
 if ($broken) { throw "Could not compile: $($broken -join ', ')" }
 
-$libs = '-lole32', '-loleaut32', '-luuid', '-lpropsys', '-lshell32', '-lshlwapi', '-luser32', '-ladvapi32'
-$programs = @{ core_test = 'core_test', 'core', 'tags'; audio_test = 'audio_test', 'aac', 'miniaudio' }
-foreach ($name in 'core_test', 'audio_test') {
+$libs = '-lole32', '-loleaut32', '-luuid', '-lpropsys', '-lshell32', '-lshlwapi', '-luser32', '-ladvapi32', '-lgdi32'
+foreach ($name in $programs.Keys) {
     $exe, $stamp = "$out\$name.exe", "$out\$name.exe.key"
     $key = ($programs[$name] | ForEach-Object { [IO.File]::ReadAllText("$out\$_.key") }) -join "`n"
     # Linked again only when an object changed: a new program is slow to start while the virus scanner looks at it
@@ -86,23 +135,15 @@ foreach ($name in 'core_test', 'audio_test') {
 Write-Host ("Built in {0:n1} s" -f $clock.Elapsed.TotalSeconds)
 
 $data = Join-Path ([IO.Path]::GetTempPath()) "wasabi test $([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory "$data\profile", "$data\appdata", "$data\core", "$data\audio" | Out-Null
+New-Item -ItemType Directory "$data\profile", "$data\appdata" | Out-Null
 $saved = @{ RECORDER_DATA = $env:RECORDER_DATA; USERPROFILE = $env:USERPROFILE; APPDATA = $env:APPDATA }
 $failed = @()
 try {
     $env:RECORDER_DATA = "$data\appdata"; $env:APPDATA = "$data\appdata"
-    foreach ($run in @(@{ name = 'core_test'; data = "$data\core" }, @{ name = 'audio_test'; data = "$data\audio" })) {
-        New-Item -ItemType Directory -Force "$($run.data)\profile" | Out-Null
-        $env:USERPROFILE = "$($run.data)\profile"
-        $process = Start-Program "$out\$($run.name).exe" @($run.data, "$PSScriptRoot\samples")
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill(); $process.WaitForExit()
-            Write-Host "FAIL $($run.name): still running after 30 s, so it was stopped"
-            $failed += $run.name
-        } elseif ($process.ExitCode -ne 0) {
-            Write-Host "FAIL $($run.name): exit code $($process.ExitCode)"
-            $failed += $run.name
-        }
+    foreach ($name in $programs.Keys) {
+        New-Item -ItemType Directory -Force "$data\$name\profile" | Out-Null
+        $env:USERPROFILE = "$data\$name\profile"
+        if (-not (Test-Program $name "$out\$name.exe" @("$data\$name", "$PSScriptRoot\samples") 60)) { $failed += $name }
     }
 } finally {
     $note = "$data\not-checked.txt"
@@ -110,10 +151,25 @@ try {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     try { Remove-Item -LiteralPath $data -Recurse } catch { Write-Host "Could not remove the test folder $data" }
 }
+if ($Set -eq 'slow') {
+    # With the real USERPROFILE and APPDATA again: these watch that the user's own folders stay as they were
+    $note = Join-Path ([IO.Path]::GetTempPath()) "wasabi note $([guid]::NewGuid().ToString('N')).txt"
+    $env:WASABI_TEST_NOTE = $note
+    foreach ($script in @(@{ name = 'ui_test'; limit = 600 }, @{ name = 'measure'; limit = 180 })) {
+        $arguments = '-B', "$PSScriptRoot\$($script.name).py", "$out\app\Wasabi.exe"
+        if (-not (Test-Program $script.name $python $arguments $script.limit)) { $failed += $script.name }
+    }
+    $env:WASABI_TEST_NOTE = $null
+    if (Test-Path -LiteralPath $note) {
+        $unchecked += " - " + ((Get-Content -LiteralPath $note) -join ', ')
+        Remove-Item -LiteralPath $note
+    }
+}
 $seconds = "{0:n1} s" -f $clock.Elapsed.TotalSeconds
-if ($failed) { Write-Host "Wasabi tests FAILED ($($failed -join ', ')) in $seconds$unchecked"; exit 1 }
-Write-Host "Wasabi tests passed in $seconds$unchecked"
+if ($failed) { Write-Host "Wasabi $Set tests FAILED ($($failed -join ', ')) in $seconds$unchecked"; exit 1 }
+Write-Host "Wasabi $Set tests passed in $seconds$unchecked"
 } finally {
+    try { Remove-Leftovers } catch { Write-Host "Could not look for test leftovers: $_" }
     $lock.ReleaseMutex()
     $lock.Dispose()
 }
