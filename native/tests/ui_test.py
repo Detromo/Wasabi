@@ -24,6 +24,11 @@ EQ_TOP = 164 + 43  # where an equalizer slider is at +12; 60 lower it is at -12
 EQ_ON, EQ_FLAT = (223, 178), (264, 178)
 VOLUME_HALF = (193 + 170 / 2, 102)
 
+# Messages from outside the window (shell.h). Never send id 1: that is the record hotkey.
+WM_COMMAND, WM_HOTKEY, WM_MEDIA, TASKBAR_CLICK = 0x111, 0x312, 0x8005, 0x1800
+PLAY, STOP, PREVIOUS, NEXT = 2, 3, 4, 5
+VK_MEDIA_NEXT, VK_MEDIA_PREVIOUS, VK_MEDIA_STOP = 0xB0, 0xB1, 0xB2
+
 
 def tone(path, seconds, seed=1):
     """A quiet stereo WAV in which every sample depends on its place, so that a cut part can be recognised."""
@@ -282,6 +287,31 @@ class Tests(WindowTest):
         app.close()
         saved = self.box.read_json()
         self.assertEqual((saved["volume"], saved["hotkey"], saved["folder"]), (70, "Ctrl+Alt+R", ""))
+
+
+    def test_12_media_keys_work_when_not_recording(self):
+        # Ignoring them while recording cannot be tested: no test records from the microphone.
+        for name in ("a.wav", "b.wav"):
+            tone(self.box.path(name), 30)
+        self.box.write_settings()
+        app = self.open()
+        app.key(drive.VK_RETURN)
+        for way, message, wparam in (("hotkey", WM_HOTKEY, NEXT), ("media controls", WM_MEDIA, PREVIOUS),
+                                     ("taskbar button", WM_COMMAND, TASKBAR_CLICK << 16 | NEXT),
+                                     ("key in the window", drive.WM_KEYDOWN, VK_MEDIA_PREVIOUS),
+                                     ("key in the window", drive.WM_KEYDOWN, VK_MEDIA_NEXT),
+                                     ("hotkey", WM_HOTKEY, PREVIOUS)):
+            before = app.title()
+            app.send(message, wparam)
+            expected = "b - Wasabi" if before == "a - Wasabi" else "a - Wasabi"
+            self.assertEqual(app.title(), expected, f"the {way} did not change the track")
+        app.send(WM_HOTKEY, STOP)
+        self.assertEqual(app.title(), "Wasabi", "the Stop hotkey did not stop")
+        app.send(WM_HOTKEY, PLAY)
+        self.assertEqual(app.title(), "a - Wasabi", "the Play hotkey did not play")
+        app.key(VK_MEDIA_STOP)
+        self.assertEqual(app.title(), "Wasabi")
+        app.close()
 
 
 @contextlib.contextmanager

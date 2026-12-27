@@ -3,6 +3,7 @@
 Voice recorder and small music player in one retro window, with five skins. Records to WAV files named by date and time; plays WAV, MP3, FLAC and OGG.
 
 - **REC** starts recording and saves when pressed again. Pause works too; the clock leaves pauses out.
+- While recording, the taskbar says PAUSED when paused and MUTED when the microphone is muted in Windows; the window says to click **MUTE**. If a recording fails, the window comes to the front without taking your typing and says why until you click it or press a key in it.
 - **PL** opens the playlist: the recordings folder, or any folder you browse to.
 - Right-click the main window to choose the microphone. The CLIP light means the sound was too loud; click it to reset.
 - **GAIN** is the microphone level in Windows (the same one as in Settings > Sound); click the percentage to mute. While you talk normally, the MIC bar should reach about two thirds or more without lighting CLIP. If it stays low at 100%, the microphone itself is weak or blocked.
@@ -32,7 +33,7 @@ It changes only what you hear: recordings and saved clips stay as they are. Rais
 |---|---|
 | Space | Play / pause; also pauses a recording |
 | R | Record / stop and save |
-| Media keys | Play/pause, stop, previous, next, while this window is active |
+| Media keys | Play/pause, stop, previous, next, while this window is active; ignored while recording |
 | Left / Right | Back / forward 5 seconds |
 | Shift+Left / Right | Move 0.1 second, or less when zoomed in |
 | Home | Back to the start |
@@ -83,7 +84,7 @@ Press N to mark a moment while recording or playing. Bookmarks show as blue tick
 - Artist and title from the file's tags
 - No gap between tracks, and even loudness (ReplayGain) for files that carry it
 - A choice of output device, balance, and a preamp in the equalizer
-- Media keys that work from any program, and the song with its buttons in the Windows volume flyout and on the lock screen. Turn both off by right-clicking the main window
+- Media keys that work from any program, and the song with its buttons in the Windows volume flyout and on the lock screen. Turn both off by right-clicking the main window. While recording they do nothing, so a headset button cannot pause or end a recording by accident; Space, the window's buttons and the taskbar preview still work
 - A short fade when you pause or stop; right-click the main window to turn it off
 - Opens where you left off: the last track is selected and Play goes on from the same place
 - The track's name in the taskbar, and previous, play and next under its preview

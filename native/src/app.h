@@ -53,6 +53,8 @@ struct App {
     int grab_height = 0;
     double drag_seconds = NONE;
     Str message;
+    Str problem;        // "Recording stopped" or "Cannot record" while message says why; stays until a click or key
+    int mic_seen = -1;  // the microphone's level and mute as last drawn
     int timer_ms = 0, drawn_second = -1, shift = 0;
     bool scrolling = false, clipped = false, saving = false;
     float peaks[64]{}, heights[64]{}, level = 0, level_peak = 0;
@@ -102,6 +104,9 @@ struct App {
     void run(ButtonId);
     void key(WPARAM code, bool repeated);
     void say(const Str&);
+    void fail(const Str& what, const Str& why);
+    void dismiss();
+    void remote(UINT, WPARAM, LPARAM);
     void show();  // something changed: redraw and animate if needed
     void set_skin(const Str&);
     void toggle(bool& panel);
@@ -130,6 +135,7 @@ struct App {
     void set_speed(int delta);
     void mute();
     int volume_before = 70;
+    bool mic_muted() const { return mic->level() >= 0 && mic->muted(); }
     bool live() const { return recorder ? !recorder->paused() : playing && !player->paused(); }
     double position() const { return playing ? player->seconds() : cursor; }
     double clock_seconds() const { return recorder ? recorder->seconds() : !playing ? 0 : drag_seconds >= 0 ? drag_seconds : player->seconds(); }

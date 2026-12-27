@@ -225,13 +225,23 @@ void App::draw_button(HDC dc, ButtonId id) {
 void App::draw_title(HDC dc) {
     const Skin& s = skin();
     scrolling = false;
-    if (!message.empty()) {  // up to two short lines
-        size_t cut = message.size();
-        while (cut != Str::npos && cut && art.measure(message.substr(0, cut), 10) > u(s.message[0].w)) cut = message.rfind(L' ', cut - 1);
-        if (cut == Str::npos || !cut) cut = message.size();
-        art.text(dc, s.message[0].x, s.message[0].y, art.fit(message.substr(0, cut), 10, s.message[0].w), s.amber, 10);
-        if (cut < message.size())
-            art.text(dc, s.message[1].x, s.message[1].y, art.fit(message.substr(cut + 1), 10, s.message[1].w), s.amber, 10);
+    Str note = message;
+    if (note.empty() && recorder && mic_muted())
+        note = recorder->paused() ? L"PAUSED. Mic is muted: click MUTE" : L"Microphone is muted: click MUTE";
+    if (!note.empty()) {  // up to two short lines, in smaller letters if that is what it takes to show all of it
+        float size = 10;
+        size_t cut;
+        for (;; size--) {
+            cut = note.size();
+            while (cut != Str::npos && cut && art.measure(note.substr(0, cut), size) > u(s.message[0].w)) cut = note.rfind(L' ', cut - 1);
+            if (cut == Str::npos || !cut) cut = note.size();
+            bool all = art.measure(note.substr(0, cut), size) <= u(s.message[0].w)
+                && (cut >= note.size() || art.measure(note.substr(cut + 1), size) <= u(s.message[1].w));
+            if (all || size <= 8) break;
+        }
+        art.text(dc, s.message[0].x, s.message[0].y, art.fit(note.substr(0, cut), size, s.message[0].w), s.amber, size);
+        if (cut < note.size())
+            art.text(dc, s.message[1].x, s.message[1].y, art.fit(note.substr(cut + 1), size, s.message[1].w), s.amber, size);
         return;
     }
     Str title = L"Press R to record", info = std::to_wstring(list.tracks.size()) + L" files";
@@ -323,7 +333,7 @@ void App::draw_main(HDC dc) {
     wchar_t clock[24];
     swprintf(clock, 24, L"%02d:%02d", value / 60, value % 60);
     if (seen(*this, dc, {0, 0, float(W), float(BAR_H)})) art.text(dc, s.name_at.x, s.name_at.y, L"WASABI", s.brand, 10, s.name_align);
-    if (shaded) return art.text(dc, 80, 11 - s.flat, (recorder ? L"REC  " : left_over >= 0 ? L"-" : L"") + Str(clock), s.strip, 11);
+    if (shaded) return art.text(dc, 80, 11 - s.flat, (recorder ? recorder->paused() ? L"PAUSED  " : mic_muted() ? L"MUTED  " : L"REC  " : left_over >= 0 ? L"-" : L"") + Str(clock), s.strip, 11);
     for (auto& l : s.labels) if (seen(*this, dc, {l.x, l.y - 6, 32, 12})) art.text(dc, l.x, l.y, l.text, s.text, s.label);
     Str digits = clock;
     while (int(digits.size()) < s.digits.places + 3) digits = L" " + digits;

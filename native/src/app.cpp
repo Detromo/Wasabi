@@ -18,7 +18,7 @@ extern "C" char* __cxa_demangle(const char*, char*, size_t*, int* status) {
 }
 
 constexpr UINT WM_SCANNED = WM_APP + 3, WM_SAVED = WM_APP + 4;
-enum Timer { T_TICK = 1, T_MESSAGE, T_FILES };
+enum Timer { T_TICK = 1, T_MESSAGE, T_FILES, T_MIC };
 static const wchar_t* const CLASS = L"WorkstationRecorder";
 static const struct { const wchar_t* name; int db[BANDS]; } PRESETS[] = {
     {L"Flat", {}}, {L"Voice", {-10, -6, -2, 0, 1, 4, 4, 1, 0, -2}}, {L"Bass", {7, 6, 4, 1}},
@@ -336,10 +336,14 @@ void App::record() {
     clipped = false;
     level = level_peak = 0;
     recorder = std::make_unique<Recorder>(window, out, set.mic);
+    dismiss();
+    mic->ask(set.mic);
+    SetTimer(window, T_MIC, 1000, nullptr);  // muted in Windows? Also asked in the background and in a pause
     show();
 }
 void App::stop_recording() {
     auto done = std::move(recorder);
+    KillTimer(window, T_MIC);
     Str path = done->stop(), error = done->error();
     level = level_peak = 0;
     if (!path.empty()) {
@@ -347,7 +351,7 @@ void App::stop_recording() {
         cut_follow();
     }
     show();
-    if (!error.empty()) say((path.empty() ? L"Cannot record: " : L"Recording stopped: ") + error);
+    if (!error.empty()) fail(path.empty() ? L"Cannot record" : L"Recording stopped", error);
     else say(path.empty() ? L"Nothing was recorded" : L"Saved " + file_name(path));
 }
 // List and select a file this program just made, if its folder is open.
@@ -700,6 +704,7 @@ App::Released App::release(TrackId id) {
 static WNDPROC edit_proc;
 static LRESULT CALLBACK edit_keys(HWND box, UINT m, WPARAM w, LPARAM l) {
     bool find = box == app->find_box;
+    if ((m == WM_KEYDOWN && !(l & (1 << 30))) || m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) app->dismiss();
     if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
         if (!find) w == VK_RETURN ? app->finish_edit() : app->cancel_edit();
         else if (w == VK_RETURN && GetKeyState(VK_SHIFT) < 0) app->toggle_queue(app->picks());
@@ -1143,12 +1148,31 @@ void App::main_menu() {
 // ---- window
 
 void App::say(const Str& text) {
+    if (!problem.empty()) return;  // a failed recording stays up until it has been seen
     message = text;
     SetTimer(window, T_MESSAGE, 4000, nullptr);
     dirty_live();
 }
+// A recording failed: keep saying so until a click or a key here. The window comes up without taking the keyboard.
+void App::fail(const Str& what, const Str& why) {
+    problem = what;
+    message = what + L": " + why;
+    KillTimer(window, T_MESSAGE);
+    if (shaded) shaded = false, resize();  // the strip has no room for it
+    name_window();
+    show_window();
+    dirty_live();
+}
+void App::dismiss() {
+    if (problem.empty()) return;
+    problem.clear();
+    message.clear();
+    name_window();
+    dirty_live();
+}
 void App::name_window() {  // seen in the taskbar
-    Str name = recorder ? L"Recording" : playing ? list.at(current).label() + L" - Wasabi" : L"Wasabi";
+    Str name = recorder ? Str(mic_muted() ? L"MUTED - " : L"") + (recorder->paused() ? L"PAUSED" : L"Recording")
+        : !problem.empty() ? problem : playing ? list.at(current).label() + L" - Wasabi" : L"Wasabi";
     if (name != caption) SetWindowTextW(window, (caption = name).c_str());
     if (set.media_keys) {
         const Track& t = list.at(playing || current >= 0 ? current : -1);
@@ -1531,6 +1555,18 @@ static void let_go(App& a, float x, float y) {
 
 // ---- messages
 
+// A media key or a button outside the window: a HotkeyId. One press of a key can come both ways.
+void App::remote(UINT m, WPARAM w, LPARAM l) {
+    int number = int(w) + (m == WM_MEDIA ? 100 : 0);
+    bool twice = w != HOTKEY_RECORD && media_key && std::abs(media_key - number) == 100 && GetTickCount64() - media_time < 300;
+    media_key = twice ? 0 : number, media_time = GetTickCount64();
+    if (twice || (m == WM_MEDIA && ((l == 1 && live()) || (l == 2 && !live())))) return;
+    if (w == HOTKEY_RECORD) {
+        show_window();
+        record();
+    } else key(w == HOTKEY_PLAY ? VK_MEDIA_PLAY_PAUSE : w == HOTKEY_STOP ? VK_MEDIA_STOP : w == HOTKEY_PREV ? VK_MEDIA_PREV_TRACK : VK_MEDIA_NEXT_TRACK, false);
+}
+
 LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
     if (m == taskbar_message()) return taskbar_buttons(window, taskbar = live(), true), 0;
     float x = GET_X_LPARAM(l) / scale, y = GET_Y_LPARAM(l) / scale;
@@ -1572,6 +1608,8 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 KillTimer(window, w);
                 message.clear();
                 dirty_live();
+            } else if (w == T_MIC) {
+                mic->ask(set.mic);
             } else if (w == T_FILES) {
                 KillTimer(window, w);
                 if (!waiting_add.empty()) add_from_explorer(std::move(waiting_add));
@@ -1580,8 +1618,10 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 waiting.clear();
             }
             return 0;
-        case WM_LBUTTONDOWN: press(*this, x, y, false); motion(*this, x, y); return 0;
+        case WM_LBUTTONDOWN: dismiss(); press(*this, x, y, false); motion(*this, x, y); return 0;
+        case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: dismiss(); break;
         case WM_LBUTTONDBLCLK: {
+            dismiss();
             press(*this, x, y, true);
             if (pressed) motion(*this, x, y);
             return 0;
@@ -1619,21 +1659,16 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             else if (y < (shaded ? float(BAR_H) : skin().height)) set_volume(set.volume + 5 * up);
             return 0;
         }
-        case WM_KEYDOWN: key(w, l & (1 << 30)); return 0;
-        case WM_MEDIA: case WM_HOTKEY: {
-            // One press of a key can come both ways
-            int number = int(w) + (m == WM_MEDIA ? 100 : 0);
-            bool twice = w != HOTKEY_RECORD && media_key && std::abs(media_key - number) == 100 && GetTickCount64() - media_time < 300;
-            media_key = twice ? 0 : number, media_time = GetTickCount64();
-            if (twice || (m == WM_MEDIA && ((l == 1 && live()) || (l == 2 && !live())))) return 0;
-            if (w == HOTKEY_RECORD) {
-                show_window();
-                record();
-            } else key(w == HOTKEY_PLAY ? VK_MEDIA_PLAY_PAUSE : w == HOTKEY_STOP ? VK_MEDIA_STOP : w == HOTKEY_PREV ? VK_MEDIA_PREV_TRACK : VK_MEDIA_NEXT_TRACK, false);
+        case WM_KEYDOWN:
+            if (!(l & (1 << 30))) dismiss();
+            // While recording, media keys do nothing: a headset button or a press meant for music must not pause it
+            if (!(recorder && w >= VK_MEDIA_NEXT_TRACK && w <= VK_MEDIA_PLAY_PAUSE)) key(w, l & (1 << 30));
             return 0;
-        }
+        case WM_MEDIA: case WM_HOTKEY:
+            if (!recorder || w == HOTKEY_RECORD) remote(m, w, l);
+            return 0;
         case WM_COMMAND:
-            if (HIWORD(w) == TASKBAR_CLICK) return handle(WM_HOTKEY, LOWORD(w), 0);
+            if (HIWORD(w) == TASKBAR_CLICK) return dismiss(), remote(WM_HOTKEY, LOWORD(w), 0), 0;  // a deliberate click: also while recording
             if (HIWORD(w) == EN_CHANGE && HWND(l) == find_box) refilter(), dirty_all();
             if (HIWORD(w) == EN_KILLFOCUS && edit && HWND(l) == edit) cancel_edit();
             return 0;
@@ -1675,7 +1710,15 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             return TRUE;
         }
         case WM_AUDIO: audio_event(w, int(l)); return 0;
-        case WM_MIC_LEVEL: dirty_live(); return 0;
+        case WM_MIC_LEVEL: {
+            int now = mic->level() * 2 + mic->muted();
+            if (now != mic_seen) {  // asked every second while recording: draw only news
+                mic_seen = now;
+                name_window();
+                dirty_live();
+            }
+            return 0;
+        }
         case WM_SCANNED: scanned(reinterpret_cast<void*>(l)); return 0;
         case WM_SAVED: saved(reinterpret_cast<void*>(l)); return 0;
         case WM_DPICHANGED: {
