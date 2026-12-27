@@ -1,0 +1,43 @@
+// Everything that talks to Windows around the window: hotkeys, dropped files, single instance, microphone level,
+// file associations. No threads that poll; idle cost is zero.
+#pragma once
+#include <string>
+#include <vector>
+
+using Str = std::wstring;
+constexpr unsigned WM_MIC_LEVEL = 0x8002;  // WM_APP + 2: MicLevel has news
+
+// WM_HOTKEY arrives in the window with these ids.
+enum HotkeyId { HOTKEY_RECORD = 1, HOTKEY_PLAY, HOTKEY_STOP, HOTKEY_PREV, HOTKEY_NEXT };
+bool set_record_hotkey(void* window, const Str& keys);  // "Ctrl+Alt+R" etc., "off"; false if another program has it
+int set_media_keys(void* window, bool on);              // how many of the 4 could be had
+
+// Previous, play/pause and next under the taskbar's preview. They arrive as WM_COMMAND: LOWORD a HotkeyId, HIWORD TASKBAR_CLICK
+constexpr unsigned TASKBAR_CLICK = 0x1800;
+unsigned taskbar_message();                             // Windows sends it when the taskbar button exists: then call this
+void taskbar_buttons(void* window, bool playing, bool fresh);  // fresh: the first time for this taskbar button
+
+void accept_drops(void* window);                        // then WM_DROPFILES arrives in the window
+std::vector<Str> dropped_files(void* drop);             // for WM_DROPFILES; releases it
+
+// One running copy per Windows user. The first gets files of later ones as WM_COPYDATA.
+bool first_instance(const wchar_t* name);               // keeps a mutex until the program ends
+bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths);  // absolute; empty: just show it
+bool received_files(long long lparam, std::vector<Str>& paths);  // for WM_COPYDATA; false if it is not ours or damaged
+std::vector<Str> command_line_files();                  // absolute paths
+
+class MicLevel {  // the microphone's level and mute in Windows; calls are made on its own sleeping thread
+public:
+    explicit MicLevel(void* window);
+    ~MicLevel();
+    void ask(const Str& mic, int level = -1, int muted = -1);  // change what is given, then read both; last one wins
+    int level() const;   // 0..100, -1 unknown
+    bool muted() const;
+private:
+    struct Impl;
+    Impl* me;
+};
+
+// Per user, no administrator: "Open with" and Default apps for wav mp3 flac ogg m4a aac. Never takes over defaults.
+bool register_files(const Str& exe, const wchar_t* root = nullptr);  // root: other registry path under HKCU, for tests
+bool unregister_files(const wchar_t* root = nullptr);                // removes exactly what the other one wrote

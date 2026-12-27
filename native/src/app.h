@@ -1,0 +1,224 @@
+// The window: what is open, what plays, mouse, keys and drawing. Everything here runs on the one UI thread.
+#pragma once
+#include <memory>
+#include <thread>
+#include "audio.h"
+#include "core.h"
+#include "shell.h"
+#include "skin.h"
+
+constexpr Color GREEN = RGB(0x35, 0xe8, 0x67), RED = RGB(0xff, 0x3b, 0x3b), BLUE = RGB(0x7f, 0xd0, 0xff), WHITE = 0xffffff;
+constexpr double NONE = -1;  // an unmarked side of the clip
+
+enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Clip, Mute, Gain, Volume, Seek, Fader, Level, Rows, Wave };
+struct Spotted { On on = On::Nothing; int i = 0; };
+constexpr int EDIT_TIME = -100, EDIT_PRESET = -101;  // App::edit_what, besides levels and tracks
+
+struct App {
+    HWND window{};
+    HINSTANCE instance{};
+    float scale = 1;
+    Str data, out;  // folders: settings, recordings
+    Settings set;
+    std::unique_ptr<Bookmarks> marks;
+    Playlist list;
+    Art art;
+    std::unique_ptr<Player> player;
+    std::unique_ptr<Recorder> recorder;
+    std::unique_ptr<MicLevel> mic;
+
+    // playback
+    bool playing = false;
+    TrackId current = -1, next = -1;
+    int token = 0, now_token = 0, next_token = 0, failures = 0;  // token: the last one given out
+    bool stop_after = false;                  // stop when this track ends
+    TrackId resume = -1;                      // was open when the program closed last time: goes on from resume_at
+    double resume_at = 0;
+
+    // window
+    bool shaded = false;
+    float tops[5]{-1, -1, -1, -1, -1}, height = 0;  // by Panel; -1: closed
+    HDC back{};
+    HBITMAP bitmap{};
+    SIZE back_size{};
+    Spotted held;      // under the mouse button
+    bool pressed = false;
+    POINT grab{};
+    RECT grab_window{};
+    int wheel = 0;     // turned, but not a whole step yet
+    HWND tip{};
+    Spotted tip_for;
+    int taskbar = -1;  // what its buttons show; -1: not made yet
+    Str caption;
+    int grab_height = 0;
+    double drag_seconds = NONE;
+    Str message;
+    int timer_ms = 0, drawn_second = -1, shift = 0;
+    bool scrolling = false, clipped = false, saving = false;
+    float peaks[64]{}, heights[64]{}, level = 0, level_peak = 0;
+    ULONGLONG peak_time = 0;
+
+    // playlist panel
+    std::vector<TrackId> view;
+    int chosen = -1, top_row = 0;
+    HWND find_box{}, edit{};
+    HBRUSH edit_brush{};
+    int edit_what = 0;  // a TrackId when renaming, -1 - fader, or EDIT_...
+
+    // CUT panel
+    TrackId cut_track = -1;
+    std::unique_ptr<Wave> wave;
+    double from = NONE, to = NONE, cursor = 0, left = 0, span = 0, focus = 0;
+    int wave_grab = 0;  // 1 new, 2 scroll, 3 start bar, 4 end bar
+    float wave_origin = 0;
+    bool wave_moved = false;
+    std::vector<short> low, high;
+
+    // background work
+    std::thread scanner;
+    std::shared_ptr<bool> scan_quit;
+    std::vector<std::thread> savers;
+    std::vector<Str> waiting;  // files from Explorer, collected for a moment
+
+    const Skin& skin() const { return art.skin(); }
+    int u(float v) const { return art.px(v); }
+    bool open(Panel p) const { return tops[int(p)] >= 0; }
+    float top(Panel p) const { return tops[int(p)]; }
+
+    // app.cpp: start, windows messages, actions
+    bool start(HINSTANCE);
+    LRESULT handle(UINT, WPARAM, LPARAM);
+    void close();
+    void resize(int x, int y);
+    void resize();
+    void run(ButtonId);
+    void key(WPARAM code, bool repeated);
+    void say(const Str&);
+    void show();  // something changed: redraw and animate if needed
+    void set_skin(const Str&);
+    void toggle(bool& panel);
+    void show_window();
+    void name_window();
+    void hover(float x, float y);
+    void find();
+    void jump_box();
+    void toggle_queue(TrackId);
+    void toggle_stop_after();
+
+    void play(TrackId, double at = 0, bool paused = false, bool chosen_by_user = true);
+    void follow(TrackId);
+    void halt(bool wait = false);
+    void play_key();
+    void pause();
+    void stop();
+    void skip(int delta);
+    void seek(double);
+    void plan_next();
+    void audio_event(WPARAM, int);
+    Source source(TrackId, int token);
+    Sound sound() const;
+    void send_sound() { player->set(sound()); }
+    void set_volume(int);
+    void set_speed(int delta);
+    void mute();
+    int volume_before = 70;
+    bool live() const { return recorder ? !recorder->paused() : playing && !player->paused(); }
+    double position() const { return playing ? player->seconds() : cursor; }
+
+    void record();
+    void stop_recording();
+    void add_file(const Str& path, double seconds);
+
+    void set_fader(int i, int value);
+    int fader(int i) const { return i < BANDS ? set.eq_bands[i] : i == BANDS ? set.preamp : set.balance; }
+    void use_eq();
+    void eq_menu();
+    Str preset() const;
+    std::vector<std::pair<Str, std::vector<int>>> own_presets() const;
+    void save_preset(const Str& name, bool remove);
+
+    void open_folder(const Str&);
+    void open_files(std::vector<Str>);
+    void list_menu();
+    void sort_list(int how);
+    void drop_missing();
+    void main_menu();
+    void row_menu();
+    void after_list(TrackId select = -1);
+    void refilter(TrackId select = -1);
+    void scan();
+    void stop_scan();
+    void scanned(void*);
+    TrackId selected() const { return chosen >= 0 && chosen < int(view.size()) ? view[chosen] : -1; }
+    void select(TrackId);
+    void choose(int);
+    void scroll(int);
+    int row_height();
+    int room();
+    struct Released { double at = NONE; bool paused = false; };
+    Released release(TrackId);
+    bool busy(TrackId);
+    void rename();
+    void erase();
+    void edit_box(int what, RECT, const Str& text, float size, Face, bool centered);
+    void finish_edit();
+    void cancel_edit();
+
+    void bookmark();
+    void go_bookmark(int delta);
+    void mark(int which);
+    void set_marks(double start, double end);
+    void save(bool remove);
+    void saved(void*);
+
+    // cut.cpp: the CUT panel
+    void cut_show(TrackId);
+    void cut_follow();
+    void cut_load();
+    void cut_unload();
+    void cut_go(double);
+    void look(double left, double span);
+    void zoom(double factor, double around = NONE);
+    void zoom_clip();
+    void draw_cut(HDC);
+    void wave_press(float x, float y);
+    void wave_motion(float x);
+    void wave_release(float x);
+    double total() const;
+    double shown() const;
+    double end() const { return to < 0 ? total() : to; }
+    float wave_x(double) const;
+    double wave_at(float x) const;
+    float playhead_x() const;
+    float drawn_playhead = -99;
+
+    // draw.cpp: drawing and where things are
+    bool place(ButtonId, Box&) const;
+    Box chip(int) const;
+    Spotted spot(float x, float y) const;
+    void paint(HDC, const RECT&);
+    void draw_button(HDC, ButtonId);
+    void draw_main(HDC);
+    void draw_title(HDC);
+    void draw_visual(HDC);
+    void show_visual();
+    void main_back(HDC, const RECT&);
+    void drop_base();
+    HDC base{};
+    HGDIOBJ base_old{};
+    unsigned drawn_look = 0;
+    void draw_meter(HDC);
+    void draw_seek(HDC);
+    void draw_eq(HDC);
+    void draw_rows(HDC);
+    void tick();  // only what moves
+    void dirty(Box, float margin = 1);
+    void dirty(ButtonId);
+    void dirty_slider(const Slider&);
+    void dirty_all() { InvalidateRect(window, nullptr, FALSE); }
+    void dirty_live();  // clock, title, sliders of the main panel
+    Box title_area() const;
+    Box rows_area() const;
+    Box clock_area() const;
+    int lit(ButtonId) const;
+};

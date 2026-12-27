@@ -16,6 +16,16 @@ Press **SKIN** in the title bar (or K) to open the selector, click a skin to use
 
 Glass Classic (the default), Black Glass, Frosted Glass, Liquid Metal, and Winamp Classic, the original flat look. All artwork is drawn by the program itself.
 
+## Equalizer
+
+Press **EQ** in the title bar (or E) to open it. Ten sliders make low to high sounds louder or softer, up to 12 dB each way. Moving one switches the equalizer on; double-click it to put it back to 0. To type an exact level, double-click the number above a slider and press Enter; Esc cancels.
+
+- **ON** switches the equalizer on or off and keeps your sliders. It keeps working while the panel is closed.
+- **FLAT** puts all sliders back to 0.
+- The last button lists the presets: Flat, Voice, Bass, Treble and Loudness. It says CUSTOM when you have set your own.
+
+It changes only what you hear: recordings and saved clips stay as they are. Raising a band turns everything else down a little to prevent distortion, so turn VOL up if it gets too quiet.
+
 ## Keys
 
 | Key | Action |
@@ -38,6 +48,7 @@ Glass Classic (the default), Black Glass, Frosted Glass, Liquid Metal, and Winam
 | I, O, S (or Ctrl+S), Esc | Clip: mark start, mark end, save, clear |
 | Ctrl+X | Save a copy without the marked section |
 | + / - | Zoom the CUT panel |
+| E | Show / hide the equalizer |
 | K | Show / hide the skin selector |
 | Ctrl+T | Always on top |
 
@@ -60,7 +71,43 @@ While playing, the marked section repeats, and moving a bar plays from it: the l
 
 Press N to mark a moment while recording or playing. Bookmarks show as blue ticks on the seek bar and the waveform; `,` and `.` jump between them. They follow a file when you rename it here, and carry over into clips. They are lost if you rename or move the file elsewhere, or delete it.
 
-## Install
+## Native version
+
+[native/](native) holds the same recorder as one small Windows program that needs no Python. It uses the same settings, bookmarks and recordings, so you can switch either way; run only one at a time. It adds:
+
+- M4A/AAC files, M3U playlists and a queue
+- Dropping files on the window, and "Open with" in Explorer
+- Artist and title from the file's tags
+- No gap between tracks, and even loudness (ReplayGain) for files that carry it
+- A choice of output device, balance, and a preamp in the equalizer
+- Media keys that work from any program
+- Opens where you left off: the last track is selected and Play goes on from the same place
+- The track's name in the taskbar, and previous, play and next under its preview
+- Stop after this track, time left (click the clock), and going to a typed time
+- The mouse wheel changes the volume anywhere on the main panel, and moves 5 seconds on the seek bar
+- The window holds on to screen edges when you drag it there
+- Folders open with their subfolders; turn that off under **LIST**
+- Sorting by name, date, title or folder, either way round, and taking missing files off the list, under **LIST**
+- Your own equalizer sounds: set the levels, click the preset button and choose "Save these levels as"
+
+| Key (native version) | Action |
+|---|---|
+| J, F3 or Ctrl+F | Find, from anywhere. Enter plays, Shift+Enter adds to the queue |
+| Ctrl+J | Go to a time, such as 1:23 or 1:02:03 |
+| Ctrl+V | Stop after this track |
+| Q | Add the selected track to the queue, or take it out |
+
+Install it from the repo root. No administrator rights:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File recorder\native\install.ps1
+```
+
+This points the "Recorder" desktop shortcut at the native version. To undo it, run the same command with `-Uninstall`; run `recorder\install.ps1` to go back to the Python version. If `Recorder.exe` is missing it is built first, which needs LLVM-MinGW: `winget install MartinStorsjo.LLVM-MinGW.UCRT`. After changing the source, run `native\build.ps1`.
+
+If sound starts many seconds late just after you open it, Windows is slow to open the speaker. Leave Recorder open: it keeps the speaker ready, so later starts are immediate.
+
+## Install (Python version)
 
 Needs a Python that comes with Tk 9, such as 3.15 from python.org, and internet the first time. To check yours: `py -3 -c "import tkinter; print(tkinter.TkVersion)"`. No administrator rights. From the repo root:
 
@@ -74,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File recorder\install.ps1
 
 Recordings go to `Documents\Recordings`. To change that, set `RECORDINGS_DIR` in the `.env` file at the repo root (see [.env.example](../.env.example)) and reopen the recorder.
 
-Window position, folder, volume, microphone and the other choices are kept in `%APPDATA%\Workstation\recorder.json`. Delete it to start fresh. Bookmarks are in `bookmarks.json` beside it.
+Window position, folder, volume, equalizer, microphone and the other choices are kept in `%APPDATA%\Workstation\recorder.json`. Delete it to start fresh. Bookmarks are in `bookmarks.json` beside it.
 
 ## "No microphone"
 

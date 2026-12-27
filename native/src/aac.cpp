@@ -1,0 +1,554 @@
+// AAC and M4A through Windows' Media Foundation, loaded only when such a file is opened.
+// Plain AAC goes straight to Windows' decoder, on our own thread. Media Foundation's file reader costs about ten times as
+// much while playing, because it passes every frame through several threads; it is used only for the unusual files.
+#include "audio_private.h"
+#include <windows.h>
+#include <initguid.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <limits.h>
+#include <math.h>
+#include <string.h>
+#include <algorithm>
+
+namespace {
+
+const GUID AAC_DECODER = {0x32d186a7, 0x218f, 0x4c75, {0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99}};
+
+template <class T> struct Com {
+    T* p = nullptr;
+    ~Com() { if (p) p->Release(); }
+    T** operator&() { return &p; }
+    T* operator->() const { return p; }
+};
+
+struct Media {  // the few functions needed
+    decltype(&MFStartup) startup;
+    decltype(&MFShutdown) shutdown;
+    decltype(&MFCreateMediaType) media_type;
+    decltype(&MFCreateSample) sample;
+    decltype(&MFCreateMemoryBuffer) memory;
+    HRESULT(WINAPI* stream)(IStream*, IMFByteStream**);
+    decltype(&MFCreateSourceReaderFromByteStream) reader;
+    bool ready = false;
+} media;
+bool missing = false;
+
+BOOL CALLBACK load_media(PINIT_ONCE, void*, void**) {
+    HMODULE plat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE rw = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto get = [](HMODULE from, const char* name, auto& to) {
+        to = from ? reinterpret_cast<std::remove_reference_t<decltype(to)>>(reinterpret_cast<void*>(GetProcAddress(from, name))) : nullptr;
+        return to != nullptr;
+    };
+    media.ready = get(plat, "MFStartup", media.startup) && get(plat, "MFShutdown", media.shutdown) &&
+                  get(plat, "MFCreateMediaType", media.media_type) && get(plat, "MFCreateSample", media.sample) &&
+                  get(plat, "MFCreateMemoryBuffer", media.memory) && get(plat, "MFCreateMFByteStreamOnStream", media.stream) &&
+                  get(rw, "MFCreateSourceReaderFromByteStream", media.reader);
+    return TRUE;
+}
+
+unsigned big(const unsigned char* p) { return unsigned(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+struct Layout {  // what the headers say
+    bool mp4 = false, sound = false, damaged = false;
+    unsigned scale = 0, rate = 0;      // media time scale; sample rate
+    double seconds = -1;               // of the media
+    long long skip = 0, total = -1;    // in time scale units: encoder delay and real length; total -1: unknown
+    int channels = 0;
+    bool plain = false;                // AAC whose frames we can find ourselves
+    bool other = false;                // sound, but only for Media Foundation's reader: ALAC, or a file in fragments
+    bool alac = false, fragments = false;
+    std::vector<unsigned char> config; // AudioSpecificConfig
+    long long sizes_at = 0, chunks_at = 0, groups_at = 0;  // tables of an MP4 file
+    bool wide = false;                 // 64-bit places
+    std::vector<unsigned> places;      // of every frame
+    std::vector<unsigned short> sizes;
+};
+
+// Goes through the boxes of an MP4 file between two positions.
+void boxes(FILE* f, long long from, long long to, Layout& all, Layout& track, unsigned& movie_scale, int depth) {
+    while (from + 8 <= to && depth < 8) {
+        unsigned char head[16];
+        if (_fseeki64(f, from, SEEK_SET) || fread(head, 1, 8, f) != 8) return;
+        long long size = big(head), body = 8;
+        if (size == 1) {
+            if (fread(head + 8, 1, 8, f) != 8) return;
+            size = static_cast<long long>(big(head + 8)) << 32 | big(head + 12), body = 16;
+        }
+        if (size == 0) size = to - from;
+        if (size < body || size > to - from) return void(all.damaged = true);
+        auto is = [&](const char* name) { return !memcmp(head + 4, name, 4); };
+        unsigned char d[512] = {};
+        auto load = [&] { return int(fread(d, 1, size_t(std::min<long long>(sizeof d, size - body)), f)); };
+        long long inside = from + body, end = from + size;
+        if (is("moov") || is("mdia") || is("minf") || is("stbl") || is("edts") || is("udta") || is("ilst")) {
+            boxes(f, inside, end, all, track, movie_scale, depth + 1);
+        } else if (is("trak")) {
+            Layout one;
+            boxes(f, inside, end, all, one, movie_scale, depth + 1);
+            if (one.total < -1) one.total = llround(double(-2 - one.total) * one.scale / movie_scale);
+            if (one.sound && !all.sound) {
+                if (all.total >= 0) one.skip = all.skip, one.total = all.total;  // iTunes' numbers were first
+                one.mp4 = true;
+                one.damaged |= all.damaged, one.fragments |= all.fragments;
+                all = one;
+            }
+        } else if (is("moof")) {
+            all.fragments = true;
+        } else if (is("meta")) {
+            boxes(f, inside + 4, end, all, track, movie_scale, depth + 1);
+        } else if (is("mvhd")) {
+            if (load() >= 24) movie_scale = big(d + (d[0] ? 20 : 12));
+        } else if (is("mdhd")) {
+            if (load() >= 20) {
+                track.scale = big(d + (d[0] ? 20 : 12));
+                double length = d[0] ? big(d + 24) * 4294967296.0 + big(d + 28) : big(d + 16);
+                if (track.scale) track.seconds = length / track.scale;
+            }
+        } else if (is("elst")) {  // edts comes before mdia, so the times are converted later
+            int got = load(), wide = d[0] ? 20 : 12;
+            unsigned count = big(d + 4);
+            const unsigned char* e = d + 8;
+            for (unsigned i = 0; i < count && e + wide <= d + got; i++, e += wide) {
+                long long length = d[0] ? static_cast<long long>(big(e)) << 32 | big(e + 4) : big(e);
+                long long start = d[0] ? static_cast<long long>(big(e + 8)) << 32 | big(e + 12) : int(big(e + 4));
+                if (start < 0) continue;  // an empty stretch before the sound
+                track.skip = start;
+                if (length && movie_scale) track.total = -2 - length;  // still in the movie's time scale
+                break;
+            }
+        } else if (is("stsd")) {
+            if (load() >= 44) {
+                track.sound = !memcmp(d + 12, "mp4a", 4) || !memcmp(d + 12, "alac", 4);
+                track.alac = d[12] == 'a';
+                track.rate = big(d + 40) >> 16, track.channels = d[33];
+                for (int i = 44; i + 40 < int(sizeof d) && !memcmp(d + 12, "mp4a", 4); i++) {  // esds: tags 3, 4, 5
+                    if (memcmp(d + i, "esds", 4)) continue;
+                    const unsigned char *q = d + i + 8, *stop = d + sizeof d - 16;
+                    auto open = [&](int tag) {
+                        if (q >= stop || *q++ != tag) return 0;
+                        int n = 0;
+                        for (int k = 0; k < 4; k++) { n = n << 7 | (*q & 127); if (!(*q++ & 128)) break; }
+                        return n;
+                    };
+                    if (!open(3)) break;
+                    q += 2;
+                    int flags = *q++;
+                    if (flags & 128) q += 2;
+                    if (flags & 64) q += *q + 1;
+                    if (flags & 32) q += 2;
+                    if (q >= stop || !open(4) || *q != 0x40) break;
+                    q += 13;
+                    int n = open(5);
+                    if (n >= 2 && n <= 64 && q + n <= d + sizeof d) track.config.assign(q, q + n);
+                    break;
+                }
+            }
+        } else if (is("stsz")) {
+            track.sizes_at = inside;
+        } else if (is("stco") || is("co64")) {
+            track.chunks_at = inside, track.wide = is("co64");
+        } else if (is("stsc")) {
+            track.groups_at = inside;
+        } else if (is("----")) {  // iTunes: " 00000000 delay padding length", all hexadecimal
+            int got = load();
+            for (int i = 0; i + 90 < got; i++) {
+                if (memcmp(d + i, "iTunSMPB", 8)) continue;
+                unsigned delay = 0, padding = 0;
+                unsigned long long length = 0;
+                char text[80] = {};
+                memcpy(text, d + i + 24, 79);  // after the name comes a data box with a 16-byte header
+                if (sscanf(text, " %*8x %8x %8x %16llx", &delay, &padding, &length) == 3 && length && delay < 20000)
+                    all.skip = delay, all.total = static_cast<long long>(length);
+                break;
+            }
+        }
+        from = end;
+    }
+}
+
+const int ADTS_RATES[16] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+
+// Where every frame of an MP4 file is, from its three tables.
+bool find_frames(FILE* f, long long size, Layout& l) {
+    auto table = [&](long long at, int skip, int width, std::vector<unsigned>& to) {
+        unsigned char h[12];
+        if (!at || _fseeki64(f, at, SEEK_SET) || fread(h, 1, size_t(skip + 4), f) != size_t(skip + 4)) return false;
+        unsigned count = big(h + skip);
+        if (at + skip + 4 + static_cast<long long>(count) * width > size) return false;
+        std::vector<unsigned char> raw(size_t(count) * width);
+        if (fread(raw.data(), 1, raw.size(), f) != raw.size()) return false;
+        to.resize(raw.size() / 4);
+        for (size_t i = 0; i < to.size(); i++) to[i] = big(&raw[i * 4]);
+        return true;
+    };
+    std::vector<unsigned> sizes, chunks, groups;
+    unsigned char same[8];
+    if (!l.sizes_at || _fseeki64(f, l.sizes_at, SEEK_SET) || fread(same, 1, 8, f) != 8 || big(same + 4)) return false;
+    if (!table(l.sizes_at, 8, 4, sizes) || !table(l.chunks_at, 4, l.wide ? 8 : 4, chunks) || !table(l.groups_at, 4, 12, groups)) return false;
+    size_t frame = 0, step = l.wide ? 2 : 1;
+    for (size_t g = 0; g + 2 < groups.size() && frame < sizes.size(); g += 3) {
+        size_t last = g + 3 < groups.size() ? groups[g + 3] - 1 : chunks.size() / step;
+        for (size_t c = size_t(groups[g]) - 1; c < last && (c + 1) * step <= chunks.size(); c++) {
+            unsigned long long at = l.wide ? static_cast<unsigned long long>(chunks[c * 2]) << 32 | chunks[c * 2 + 1] : chunks[c];
+            for (unsigned k = 0; k < groups[g + 1] && frame < sizes.size(); k++, frame++) {
+                if (at + sizes[frame] > static_cast<unsigned long long>(size)) return !l.places.empty();  // cut off: play what is there
+                if (at > UINT_MAX || sizes[frame] > 0xffff) return false;
+                l.places.push_back(unsigned(at)), l.sizes.push_back(static_cast<unsigned short>(sizes[frame]));
+                at += sizes[frame];
+            }
+        }
+    }
+    return !l.places.empty();
+}
+
+Layout layout(const Str& path, bool index = false) {
+    Layout all;
+    FILE* f = open_file(path);
+    if (!f) return all;
+    unsigned char h[16] = {};
+    fread(h, 1, sizeof h, f);
+    _fseeki64(f, 0, SEEK_END);
+    long long size = _ftelli64(f);
+    if (!memcmp(h + 4, "ftyp", 4)) {
+        all.mp4 = true;
+        unsigned movie_scale = 0;
+        Layout none;
+        boxes(f, 0, size, all, none, movie_scale, 0);
+        all.mp4 = true;
+        bool found = index && all.sound && find_frames(f, size, all);
+        all.plain = found && !all.config.empty();
+        all.other = (found && all.alac) || all.fragments;
+    } else {  // bare AAC frames: count them
+        long long at = 0, frames = 0;
+        if (!memcmp(h, "ID3", 3)) at = 10 + (h[6] << 21 | h[7] << 14 | h[8] << 7 | h[9]) + (h[5] & 16 ? 10 : 0);
+        _fseeki64(f, at, SEEK_SET);
+        while (fread(h, 1, 7, f) == 7 && h[0] == 0xff && (h[1] & 0xf6) == 0xf0) {
+            int length = (h[3] & 3) << 11 | h[4] << 3 | h[5] >> 5;
+            if (length < 7) break;
+            if (!all.rate) {
+                int rate = h[2] >> 2 & 15, c = (h[2] & 1) << 2 | h[3] >> 6;
+                all.rate = ADTS_RATES[rate], all.channels = c;
+                all.config = {static_cast<unsigned char>(((h[2] >> 6) + 1) << 3 | rate >> 1), static_cast<unsigned char>((rate & 1) << 7 | c << 3)};
+            }
+            int head = h[1] & 1 ? 7 : 9;
+            if (at + length > size || at > INT_MAX || h[6] & 3 || length <= head) break;  // cut off, or several blocks in one: very rare
+            frames++;
+            if (index) all.places.push_back(unsigned(at + head)), all.sizes.push_back(static_cast<unsigned short>(length - head));
+            at += length;
+            fseek(f, length - 7, SEEK_CUR);
+        }
+        all.scale = all.rate;
+        all.sound = frames && all.rate;
+        all.plain = all.sound && index && all.channels;
+        if (all.sound) all.seconds = double(frames) * 1024 / all.rate;
+    }
+    fclose(f);
+    return all;
+}
+
+// A file for Media Foundation. Unlike its own stream it leaves the file free to be renamed.
+struct Part final : IStream {
+    LONG refs = 1;
+    FILE* file;
+    long long size, at = 0;
+    explicit Part(FILE* f) : file(f) {
+        _fseeki64(f, 0, SEEK_END);
+        size = _ftelli64(f);
+    }
+    ULONG __stdcall AddRef() override { return ULONG(InterlockedIncrement(&refs)); }
+    ULONG __stdcall Release() override {
+        LONG left = InterlockedDecrement(&refs);
+        if (!left) fclose(file), delete this;
+        return ULONG(left);
+    }
+    HRESULT __stdcall QueryInterface(REFIID id, void** to) override {
+        bool ok = id == IID_IUnknown || id == IID_IStream || id == IID_ISequentialStream;
+        *to = ok ? this : nullptr;
+        if (ok) AddRef();
+        return ok ? S_OK : E_NOINTERFACE;
+    }
+    HRESULT __stdcall Read(void* to, ULONG want, ULONG* got) override {
+        size_t n = size_t(std::clamp<long long>(size - at, 0, want));
+        n = _fseeki64(file, at, SEEK_SET) ? 0 : fread(to, 1, n, file);
+        at += n;
+        if (got) *got = ULONG(n);
+        return n || !want ? S_OK : STG_E_READFAULT;  // with "nothing more", the reader waits for ever in a damaged file
+    }
+    HRESULT __stdcall Seek(LARGE_INTEGER by, DWORD from, ULARGE_INTEGER* now) override {
+        long long to = by.QuadPart + (from == STREAM_SEEK_CUR ? at : from == STREAM_SEEK_END ? size : 0);
+        if (to < 0) return STG_E_INVALIDFUNCTION;
+        at = to;
+        if (now) now->QuadPart = ULONGLONG(at);
+        return S_OK;
+    }
+    HRESULT __stdcall Stat(STATSTG* s, DWORD) override {
+        *s = {};
+        s->type = STGTY_STREAM, s->cbSize.QuadPart = ULONGLONG(size);
+        return S_OK;
+    }
+    HRESULT __stdcall Write(const void*, ULONG, ULONG*) override { return STG_E_ACCESSDENIED; }
+    HRESULT __stdcall SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+    HRESULT __stdcall CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
+    HRESULT __stdcall Commit(DWORD) override { return S_OK; }
+    HRESULT __stdcall Revert() override { return S_OK; }
+    HRESULT __stdcall LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT __stdcall UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT __stdcall Clone(IStream**) override { return E_NOTIMPL; }
+};
+
+struct Base : Raw {  // what both ways share
+    Str path;
+    Layout plan;
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    DWORD thread = GetCurrentThreadId();
+    IMFMediaBuffer* buffer = nullptr;
+    const float* data = nullptr;  // locked
+    int left = 0;                 // frames in it
+    long long place = 0, skip = 0, total = -1;  // place: next frame to give, counted from the start of the media
+
+    explicit Base(const Str& p, Layout&& l) : path(p), plan(std::move(l)) {}
+    ~Base() override { if (com && thread == GetCurrentThreadId()) CoUninitialize(); }
+    virtual bool next(long long* at = nullptr) = 0;  // the next piece of decoded sound; at: its place, if it is known
+    bool take(IMFMediaBuffer* b) {
+        BYTE* bytes;
+        DWORD size;
+        buffer = b;
+        if (FAILED(b->Lock(&bytes, nullptr, &size))) return b->Release(), buffer = nullptr, false;
+        data = reinterpret_cast<const float*>(bytes), left = int(size / 4 / unsigned(channels));
+        return true;
+    }
+    void drop() {
+        if (!buffer) return;
+        buffer->Unlock();
+        buffer->Release();
+        buffer = nullptr, left = 0;
+    }
+    bool measured() {
+        double ratio = double(rate) / (plan.scale ? plan.scale : unsigned(rate));
+        skip = llround(double(plan.skip) * ratio);
+        if (plan.total >= 0) total = llround(double(plan.total) * ratio);
+        return true;
+    }
+    int read(float* out, int frames) override {
+        if (total >= 0) frames = int(std::clamp<long long>(skip + total - place, 0, frames));
+        if (frames <= 0 || (!left && !next())) return 0;
+        int n = std::min(frames, left);
+        memcpy(out, data, size_t(n) * channels * 4);
+        data += n * channels, left -= n, place += n;
+        return n;
+    }
+    void trim(long long n) {
+        n = std::clamp<long long>(n, 0, left);
+        data += n * channels, left -= int(n);
+    }
+    long long length() override { return total; }
+};
+
+struct Plain final : Base {  // frames found by ourselves, decoded one by one
+    FILE* file = nullptr;
+    Com<IMFTransform> decoder;
+    size_t frame = 0;     // next one to decode
+    int block = 1024;     // output frames of each
+    DWORD room = 0;
+    bool drained = false;
+    bool fixed = false;   // rate and channels are known and must stay
+
+    using Base::Base;
+    ~Plain() override {
+        drop();
+        if (file) fclose(file);
+    }
+    bool open() {
+        Com<IMFMediaType> in;
+        file = open_file(path);
+        if (!file || FAILED(CoCreateInstance(AAC_DECODER, nullptr, CLSCTX_INPROC_SERVER, IID_IMFTransform, reinterpret_cast<void**>(&decoder))) ||
+            FAILED(media.media_type(&in))) return false;
+        std::vector<unsigned char> user(12);  // the rest of HEAACWAVEINFO: raw frames, profile unknown
+        user[2] = 0xfe;
+        user.insert(user.end(), plan.config.begin(), plan.config.end());
+        in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        in->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, plan.rate);
+        in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, UINT32(plan.channels));
+        in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        in->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        in->SetBlob(MF_MT_USER_DATA, user.data(), UINT32(user.size()));
+        if (FAILED(decoder->SetInputType(0, in.p, 0)) || !output() || !next()) return false;
+        block = left, fixed = true;
+        return measured() && seek(0);
+    }
+    bool output() {  // choose float sound; again when the decoder finds out more about the file
+        for (DWORD i = 0;; i++) {
+            Com<IMFMediaType> type;
+            GUID kind;
+            if (FAILED(decoder->GetOutputAvailableType(0, i, &type))) return false;
+            if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &kind)) || kind != MFAudioFormat_Float) continue;
+            UINT32 r = 0, c = 0;
+            MFT_OUTPUT_STREAM_INFO info{};
+            type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &r), type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &c);
+            if (!r || !c || c > 8 || (fixed && (c != UINT32(channels) || r != UINT32(rate))) || FAILED(decoder->SetOutputType(0, type.p, 0)) ||
+                FAILED(decoder->GetOutputStreamInfo(0, &info))) continue;
+            rate = int(r), channels = int(c), room = std::max<DWORD>(info.cbSize, 2048 * 4 * c);
+            return true;
+        }
+    }
+    bool feed() {
+        if (frame >= plan.places.size()) return false;
+        Com<IMFSample> sample;
+        Com<IMFMediaBuffer> memory;
+        BYTE* to;
+        DWORD size = plan.sizes[frame];
+        if (size > 768u * unsigned(std::max(2, channels)) + 64) return frame++, false;  // impossible, and the decoder would hang
+        if (FAILED(media.sample(&sample)) || FAILED(media.memory(std::max<DWORD>(1, size), &memory)) || FAILED(memory->Lock(&to, nullptr, nullptr))) return false;
+        bool ok = !_fseeki64(file, plan.places[frame], SEEK_SET) && fread(to, 1, size, file) == size;
+        memory->Unlock();
+        memory->SetCurrentLength(size);
+        sample->AddBuffer(memory.p);
+        frame++;
+        return ok && SUCCEEDED(decoder->ProcessInput(0, sample.p, 0));
+    }
+    bool next(long long* = nullptr) override {
+        drop();
+        for (int tries = 0; tries < 50;) {
+            Com<IMFSample> sample;
+            IMFMediaBuffer* memory = nullptr;
+            if (FAILED(media.sample(&sample)) || FAILED(media.memory(room, &memory))) return false;
+            sample->AddBuffer(memory);
+            MFT_OUTPUT_DATA_BUFFER out{0, sample.p, 0, nullptr};
+            DWORD status = 0;
+            HRESULT r = decoder->ProcessOutput(0, 1, &out, &status);
+            if (out.pEvents) out.pEvents->Release();
+            if (SUCCEEDED(r)) {
+                if (take(memory) && left) return true;
+                drop();
+                tries++;
+                continue;
+            }
+            memory->Release();
+            if (r == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (!output()) return false;
+                tries++;
+            } else {
+                if (frame >= plan.places.size()) {
+                    if (drained) return false;
+                    drained = true;  // it still holds the last frame
+                    decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+                } else if (!feed()) tries++;  // a damaged frame: go on with the following one
+            }
+        }
+        return false;
+    }
+    // The first frames after a jump are not exact, so it starts a little earlier and drops them.
+    bool seek(long long to) override {
+        to += skip;
+        if (to >= place && to - place < left) return trim(to - place), place = to, true;
+        drop();
+        decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        drained = false;
+        frame = size_t(std::max(0ll, to / block - 4));
+        place = to;
+        long long at = static_cast<long long>(frame) * block;
+        if (frame >= plan.places.size()) return true;
+        while (next() && at + left <= to) at += left;
+        trim(to - at);
+        return true;
+    }
+};
+
+struct Other final : Base {  // Media Foundation's own reader
+    bool started = false;
+    IMFSourceReader* reader = nullptr;
+
+    using Base::Base;
+    ~Other() override {
+        drop();
+        if (reader) reader->Release();
+        if (started) media.shutdown();
+    }
+    bool open() {
+        if (FAILED(media.startup(MF_VERSION, MFSTARTUP_LITE))) return missing = true, false;
+        started = true;
+        FILE* f = open_file(path);
+        if (!f) return false;
+        Com<IStream> part;
+        part.p = new Part(f);
+        Com<IMFByteStream> file;
+        Com<IMFAttributes> about;
+        Com<IMFMediaType> want, got;
+        const DWORD audio = DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+        if (FAILED(media.stream(part.p, &file)) || FAILED(file->QueryInterface(IID_IMFAttributes, reinterpret_cast<void**>(&about)))) return false;
+        about->SetString(MF_BYTESTREAM_CONTENT_TYPE, L"audio/mp4");
+        if (FAILED(media.reader(file.p, nullptr, &reader)) || FAILED(media.media_type(&want))) return false;
+        reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        want->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+        UINT32 r = 0, c = 0;
+        if (FAILED(reader->SetStreamSelection(audio, TRUE)) || FAILED(reader->SetCurrentMediaType(audio, nullptr, want.p)) ||
+            FAILED(reader->GetCurrentMediaType(audio, &got)) || FAILED(got->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &r)) ||
+            FAILED(got->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &c)) || !r || !c || c > 8) return false;
+        rate = int(r), channels = int(c);
+        return measured() && (!skip || seek(0));
+    }
+    bool next(long long* at = nullptr) override {
+        drop();
+        for (;;) {
+            DWORD flags = 0;
+            LONGLONG time = 0;
+            Com<IMFSample> sample;
+            if (FAILED(reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, &time, &sample))) return false;
+            if (sample.p) {
+                IMFMediaBuffer* all;
+                if (FAILED(sample->ConvertToContiguousBuffer(&all)) || !take(all)) return false;
+                if (at) *at = llround(double(time) * rate / 1e7);
+                if (left) return true;
+                drop();
+            }
+            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) return false;
+        }
+    }
+    bool seek(long long to) override {
+        to += skip;
+        if (to >= place && to - place < left) return trim(to - place), place = to, true;
+        PROPVARIANT time{};
+        time.vt = VT_I8, time.hVal.QuadPart = LONGLONG(double(std::max(0ll, to - 4 * 2048)) * 1e7 / rate);
+        drop();
+        if (FAILED(reader->SetCurrentPosition(GUID_NULL, time))) return true;  // past the end
+        long long at = 0;
+        place = to;
+        while (next(&at) && at + left <= to) {}
+        trim(to - at);
+        return true;
+    }
+};
+
+template <class T> std::unique_ptr<Raw> try_open(const Str& path, Layout&& plan) {
+    auto one = std::make_unique<T>(path, std::move(plan));
+    if (!one->open()) return nullptr;
+    return one;
+}
+
+}  // namespace
+
+std::unique_ptr<Raw> open_aac(const Str& path) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, load_media, nullptr, nullptr);
+    missing = !media.ready;
+    if (missing) return nullptr;
+    Layout plan = layout(path, true);
+    if (plan.plain) if (auto one = try_open<Plain>(path, Layout(plan))) return one;
+    if (!plan.mp4 || plan.damaged || !plan.other) return nullptr;  // the reader can wait for ever for the missing part of a file
+    plan.sizes = {}, plan.places = {};
+    return try_open<Other>(path, std::move(plan));
+}
+
+double aac_seconds(const Str& path) {
+    Layout l = layout(path);
+    return !l.sound ? -1 : l.total >= 0 && l.scale ? double(l.total) / l.scale : l.seconds;
+}
+
+bool aac_missing() { return missing; }

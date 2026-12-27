@@ -34,6 +34,10 @@ BLOCK = 1024  # frames per playback write, about 23 ms
 FORMATS = {".wav", ".mp3", ".flac", ".ogg"}
 EQ_BANDS = (60, 125, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000)  # Hz
 EQ_MOST = 12  # dB up or down
+EQ_PRESETS = {  # dB for each band
+    "Flat": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "Voice": (-10, -6, -2, 0, 1, 4, 4, 1, 0, -2),
+    "Bass": (7, 6, 4, 1, 0, 0, 0, 0, 0, 0), "Treble": (0, 0, 0, 0, 0, 1, 3, 5, 6, 6),
+    "Loudness": (6, 4, 1, 0, -1, 0, 1, 3, 5, 5)}
 
 
 # ---------------------------------------------------------------- files, settings, playlist (no UI, no audio)
@@ -54,7 +58,8 @@ def recordings_dir():
 DEFAULTS = {"x": -99999, "y": -99999, "folder": "", "mic": "", "volume": 70, "shuffle": False, "repeat": "off",
             "on_top": False, "sort": "name", "visual": "spectrum", "playlist": False, "list_height": 190,
             "cut": False, "skin": "Glass Classic", "skins": False, "boost": False, "speed": 1.0,
-            "hotkey": "Ctrl+Alt+R", "eq": False, "eq_bands": [0] * 10}  # eq_bands: dB for each of EQ_BANDS
+            "hotkey": "Ctrl+Alt+R", "eq": False, "eq_open": False,
+            "eq_bands": [0] * 10}  # eq: sound on or off, eq_open: panel, eq_bands: dB for each of EQ_BANDS
 CHOICES = {"repeat": ("off", "all", "one"), "sort": ("name", "date"), "visual": ("spectrum", "scope", "off"),
            "volume": range(101), "list_height": range(100, 3000), "speed": (0.75, 1.0, 1.25, 1.5, 1.75, 2.0),
            "hotkey": ("Ctrl+Alt+R", "Ctrl+Alt+F9", "Ctrl+Shift+F9", "off")}
@@ -1010,14 +1015,22 @@ GLYPHS = {  # in a 12 x 10 box
 SEGMENTS = {"a": (2, 0, 9, 0), "b": (11, 2, 11, 9), "c": (11, 13, 11, 20), "d": (2, 22, 9, 22), "e": (0, 13, 0, 20),
             "f": (0, 2, 0, 9), "g": (2, 11, 9, 11)}  # LED digit strokes
 DIGITS = dict(zip("0123456789 ", "abcdef bc abged abgcd fgbc afgcd afgedc abc abcdefg abcdfg".split() + [""]))
-CUT_BUTTONS = ("zoom out", "zoom in", "zoom clip", "zoom all", "clear", "boost", "cut out", "save clip")
+PANEL_OF = {  # which panel a button is on; the ones not here are on the main panel
+    **dict.fromkeys(("zoom out", "zoom in", "zoom clip", "zoom all", "clear", "boost", "cut out", "save clip"), "cut"),
+    **dict.fromkeys(("eq on", "eq flat", "eq preset"), "eq"),
+    **dict.fromkeys(("browse", "refresh", "sort"), "playlist")}
 
-# Buttons: x, y (in the CUT panel: from its top; below 0: from the bottom of the playlist), width, height, label.
+# The equalizer panel is the same in every skin; only colours and materials differ.
+EQ_H, EQ_X, EQ_STEP, EQ_TOP, EQ_TALL = 126, 28, 36, 43, 60  # height, first slider, next slider, highest place, travel
+
+# Buttons: x, y (in the CUT and EQ panels: from the top; below 0: from the bottom of the playlist), width, height, label.
 # Sliders: x and y where the knob's middle starts, how far it goes, half the knob's width.
 TITLE_BUTTONS = {
+    "equalizer": (262, 4, 24, 13, "EQ"),
     "skins": (289, 4, 30, 13, "SKIN"), "minimize": (322, 4, 14.5, 13, "–"), "shade": (339.5, 4, 14.5, 13, "▴"),
     "close": (357, 4, 14.5, 13, "×")}
 PANEL_BUTTONS = {
+    "eq on": (206, 5, 34, 18, "ON"), "eq flat": (244, 5, 40, 18, "FLAT"), "eq preset": (288, 5, 82, 18, ""),
     "zoom out": (10, 126, 22, 18, "–"), "zoom in": (34, 126, 22, 18, "+"), "zoom clip": (58, 126, 52, 18, "FIT CLIP"),
     "zoom all": (112, 126, 30, 18, "ALL"), "clear": (144, 126, 44, 18, "CLEAR"), "boost": (190, 126, 46, 18, "BOOST"),
     "cut out": (238, 126, 56, 18, "CUT OUT"), "save clip": (296, 126, 74, 18, "SAVE CLIP"),
@@ -1040,7 +1053,7 @@ GLASS = {  # what the glass skins have in common
     "radius": 4, "screen radius": 5, "gloss": 0.42, "curve": 1.5, "screen gloss": 0.2, "lcd": ("#030705", "#0a1a10"),
     "button": ("#7a8297", "#4d5466", "#2d313d", "#454c5f"), "red": ("#ff8f86", "#d2232a", "#8d0b12", "#d8322f")}
 CLASSIC = GLASS | {
-    "height": 164, "lines": (78, 282), "screens": ((10, 28, 140, 84), (158, 28, 212, 18), (186, 65, 150, 10)),
+    "height": 164, "lines": 78, "screens": ((10, 28, 140, 84), (158, 28, 212, 18), (186, 65, 150, 10)),
     "labels": ((159, 70, "MIC"), (159, 86, "GAIN"), (159, 102, "VOL")), "glyph": (15, 41, 1), "digits": (47, 35, 1, 2),
     "bars": (18, 66, 124, 41, 19), "visual": (10, 62, 140, 50), "title": (164, 37, 11, 200, "#8dffae"),
     "info": (159, 55, 178, "#c0c6d4"), "message": ((164, 37, 200), (159, 55, 178)), "speed": (341, 48.5, 29, 12),
@@ -1098,14 +1111,15 @@ SKINS = {
         "flat": True, "amber": "#e0a93f", "brand": "#e0a93f", "unlit": "#ffffff", "font": "Tahoma",
         "body": ((0, "#3c3f48"), (1, "#2c2f38")), "span": 164, "sheen": None,
         "title font": "Consolas", "row font": ("Consolas", 12), "row": 14, "label": 9, "text": "#b9bdca",
-        "head": (10, 10), "name": (8, 10, "w"), "lines": (76, 284), "cut height": 152, "wave": (10, 20, 360, 102, 0),
+        "head": (10, 10), "name": (8, 10, "w"), "lines": 76, "cut height": 152, "wave": (10, 20, 360, 102, 0),
         "rows": (10, 20, 360, -56, 0), "find": (228, -30, 144, 19), "find label": (200, -20), "entry": LCD,
         "marks": (9.5, 5.5), "gap": 0.23, "glyph": (20, 41, 1), "digits": (53, 35, 1, 3),
         "title": (163, 37, 12.5, 202, GREEN), "info": (159, 55, 178, GREEN), "speed": (340, 49.5, 30, 11),
         "clip": (340, 65, 30, 10),
         "mute": (340, 80, 30, 12), "gain": (193, 86.5, 136, 7), "volume": (193, 102.5, 170, 7),
-        "seek": (24, 122.5, 332, 14), "buttons": {
-            "skins": (291, 3, 32, 14, "SKIN"), "minimize": (326, 3, 15, 14, "–"), "shade": (343, 3, 15, 14, "▴"),
+        "seek": (24, 122.5, 332, 14), "buttons": CLASSIC["buttons"] | {
+            "equalizer": (264, 3, 24, 14, "EQ"), "skins": (291, 3, 32, 14, "SKIN"),
+            "minimize": (326, 3, 15, 14, "–"), "shade": (343, 3, 15, 14, "▴"),
             "close": (360, 3, 15, 14, "×"),
             "prev": (10, 134, 32, 22, ""), "play": (43, 134, 32, 22, ""), "pause": (76, 134, 32, 22, ""),
             "stop": (109, 134, 32, 22, ""), "next": (142, 134, 32, 22, ""), "record": (180, 134, 44, 22, "REC"),
@@ -1301,7 +1315,21 @@ class Svg:
         """The lit part of a slider, full length."""
         self.rect(x + 0.6, y, w - 1.2, h, self.fade((0, color), (1, color, 0.45)), h / 2)
 
-    def knob(self, x, y, w, h, color):
+    def groove(self, x, y, w, h):
+        """The groove of an upright slider, with a line at the middle."""
+        middle = y + h / 2
+        self.rect(x - 7, middle - 0.5, w + 14, 1, self.skin["text"], 0, 0.45)
+        if self.flat:
+            return self.box(x, y, w, h, "#17181e", True)
+        self.rect(x, y, w, h, self.fade((0, "#000000", 0.9), (1, "#2a2d38", 0.9), across=True), w / 2)
+        edge = self.fade((0, "#000000", 0.5), (1, "#ffffff", 0.3), across=True)
+        self.rect(x, y, w, h, "none", w / 2, 1, edge, 0.6)
+
+    def rise(self, x, y, w, h, color):
+        """The lit part of an upright slider, from the middle to the knob."""
+        self.rect(x, y, w, h, color, 0 if self.flat else w / 2, 0.85)
+
+    def knob(self, x, y, w, h, color, upright=False):
         if self.flat:
             return self.box(x, y, w, h, "#b08a3c" if w > 20 else "#7c8294")
         cx, cy = x + w / 2, y + h / 2
@@ -1314,7 +1342,8 @@ class Svg:
         self.rect(x, y, w, h, self.fade((0, "#dfe5f2"), (0.48, "#949db3"), (0.52, "#69728a"), (1, "#a4adc4")), 3.2)
         edge = self.fade((0, "#ffffff", 0.9), (1, "#000000", 0.4))
         self.rect(x + 0.4, y + 0.4, w - 0.8, h - 0.8, "none", 3, 1, edge, 0.7)
-        self.rect(cx - 0.5, cy - 3, 1, 6, "#1c202b", 0.4, 0.6)
+        notch = (cx - 3, cy - 0.5, 6, 1) if upright else (cx - 0.5, cy - 3, 1, 6)
+        self.rect(*notch, "#1c202b", 0.4, 0.6)
 
     def digit(self, x, y, w, h, char):
         k = w / 11
@@ -1406,6 +1435,9 @@ class Svg:
             self.rect(0, 0, W, 0.8, "#ffffff", 0, 0.5)
         if main:
             self.face()
+        elif kind == "eq":
+            for i in range(len(EQ_BANDS)):
+                self.groove(EQ_X + i * EQ_STEP - 2.5, y + EQ_TOP - 4, 5, EQ_TALL + 8)
         elif kind == "cut":
             left, top, wide, high, _ = s["wave"]
             rim = 2 * self.flat
@@ -1423,7 +1455,7 @@ class Svg:
         """What is fixed on the main panel."""
         s = self.skin
         if s["lines"]:
-            left, right = s["lines"]
+            left, right = s["lines"], min(s["buttons"][name][0] for name in TITLE_BUTTONS) - 7
             for y in (6, 9, 12) if self.flat else (7.6, 10.6, 13.6):
                 self.rect(left, y, right - left, 1 if self.flat else 0.8,
                           "#7a6331" if self.flat else s["brand"], 0, 1 if self.flat else 0.4)
@@ -1477,7 +1509,7 @@ def fit(font, text, width, end="…"):
 
 KEYS = {32: "play/pause", 179: "play/pause", 178: "stop", 177: "prev", 176: "next",  # space, keyboard media keys
         90: "prev", 88: "play", 67: "pause", 86: "stop", 66: "next", 82: "record", 77: "mute sound",
-        36: "to start", 73: "mark start", 79: "mark end", 83: "save clip", 75: "skins",
+        36: "to start", 73: "mark start", 79: "mark end", 83: "save clip", 75: "skins", 69: "equalizer",
         78: "bookmark", 188: "last bookmark", 190: "next bookmark", 219: "slower", 221: "faster"}  # N , . [ ]
 REPEATING = {187: "zoom in", 107: "zoom in", 189: "zoom out", 109: "zoom out"}  # these also repeat while held down
 CTRL_KEYS = {84: "on top", 70: "find", 79: "browse", 83: "save clip", 88: "cut out", 66: "bookmark", 37: "prev",
@@ -1805,7 +1837,9 @@ class App:
             "on top": self.toggle_top, "mute sound": self.mute,
             "louder": lambda: self.set_volume(self.set["volume"] + 5),
             "quieter": lambda: self.set_volume(self.set["volume"] - 5),
-            "cut": self.toggle_cut, "skins": self.toggle_skins, "clear": lambda: self.set_marks(None, None),
+            "cut": self.toggle_cut, "skins": self.toggle_skins,
+            "equalizer": self.toggle_eq, "eq on": self.switch_eq, "eq preset": self.eq_menu,
+            "eq flat": lambda: self.set_eq(EQ_PRESETS["Flat"]), "clear": lambda: self.set_marks(None, None),
             "boost": self.toggle_boost, "cut out": lambda: self.save_clip(remove=True), "bookmark": self.bookmark,
             "last bookmark": lambda: self.go_bookmark(-1), "next bookmark": lambda: self.go_bookmark(1),
             "slower": lambda: self.set_speed(-1), "faster": lambda: self.set_speed(1),
@@ -1886,6 +1920,7 @@ class App:
         x, y = self.root.winfo_x() if x is None else x, self.root.winfo_y() if y is None else y
         self.tops, height = {}, 0  # where each open panel starts, from top to bottom
         for name, tall, shown in (("main", self.skin["height"], True), ("skins", STRIP_H, self.set["skins"]),
+                                  ("eq", EQ_H, self.set["eq_open"]),
                                   ("cut", self.skin["cut height"], self.set["cut"]),
                                   ("playlist", self.set["list_height"], self.set["playlist"])):
             if shown and not (self.shaded and height):  # shrunk to the title bar: only the first
@@ -1993,6 +2028,12 @@ class App:
         (left, indent), bottom, detail = skin["head"], self.height, amber if skin["flat"] else skin["text"]
         if "skins" in tops:
             self.text(left, tops["skins"] + indent, "SKINS", amber, tag)
+        if "eq" in tops:
+            self.text(left, tops["eq"] + indent, "EQUALIZER", amber, tag)
+            for i, hertz in enumerate(EQ_BANDS):
+                self.text(EQ_X + i * EQ_STEP, tops["eq"] + EQ_H - 11, f"{hertz // 1000}K" if hertz >= 1000 else hertz,
+                          skin["text"], tag, anchor="center")
+                self.draw_band(i)
         if "cut" in tops:
             self.text(left, tops["cut"] + indent - 1, "CUT", amber, tag)
         if "playlist" in tops:
@@ -2035,7 +2076,7 @@ class App:
         """Where every button that can be seen is: x, y, width, height, label."""
         self.places = {}
         for name, (x, y, w, h, label) in self.skin["buttons"].items():
-            panel = "cut" if name in CUT_BUTTONS else "playlist" if y < 0 else "main"
+            panel = PANEL_OF.get(name, "main")
             if panel in self.tops and (not self.shaded or y < 10):
                 self.places[name] = x, y + (self.height if y < 0 else self.tops[panel]), w, h, label
         if "skins" in self.tops:
@@ -2057,7 +2098,7 @@ class App:
         playing = bool(self.session and self.live)
         lit = {"record": bool(self.recorder), "shuffle": self.set["shuffle"], "repeat": self.set["repeat"] != "off",
                "playlist": self.set["playlist"], "cut": self.set["cut"], "boost": self.set["boost"],
-               "skins": self.set["skins"],
+               "skins": self.set["skins"], "equalizer": self.set["eq_open"], "eq on": self.set["eq"],
                "play": playing or None, "pause": (self.recorder or self.session) and not self.live or None,
                "save clip": self.cut.marks != [None, None] or None}.get(name)
         if skin["flat"] and name in ("play", "pause", "save clip"):
@@ -2067,6 +2108,8 @@ class App:
                  margin=8 if skin["orbs"] and (glyph or record) else 2)
         if name == "sort":
             label = "BY " + self.set["sort"].upper()
+        elif name == "eq preset":
+            label = self.eq_preset.upper()
         elif name == "repeat" and self.set["repeat"] == "one":
             label += " 1"
         lamp = 3 if skin["flat"] and lit is not None and h > 16 else 0
@@ -2127,6 +2170,17 @@ class App:
                 self.c.create_rectangle(self.u(left - 0.8), self.u(y - 5), self.u(left + 0.8), self.u(y + 5), fill=BLUE,
                                         width=0, tags=tag)
             self.draw_slider("seek", min(1, seconds / total), skin["amber"])
+
+    def draw_band(self, i):
+        """One slider of the equalizer."""
+        db, x, top, tag = self.set["eq_bands"][i], EQ_X + i * EQ_STEP, self.tops["eq"] + EQ_TOP, ("frame", f"band_{i}")
+        self.c.delete(tag[1])
+        middle, y = top + EQ_TALL / 2, top + (EQ_MOST - db) / (2 * EQ_MOST) * EQ_TALL
+        color = GREEN if self.set["eq"] else "#7c8294"
+        if db:
+            self.put(tag, x - 1.5, min(y, middle), "rise", 3, abs(y - middle), color)
+        self.put(tag, x - 7, y - 5.5, "knob", 14, 11, color, True, margin=5)
+        self.text(x, self.tops["eq"] + 32, f"{db:+d}" if db else "0", self.skin["text"], tag, 8, "center")
 
     def draw_speed(self):
         x, y, w, h = self.skin["speed"]
@@ -2316,6 +2370,10 @@ class App:
             left, top, w, half = skin[name]
             if left - half <= x < left + w + half and abs(y - top) < 6.5:
                 return name
+        if "eq" in self.tops:
+            i, up = round((x - EQ_X) / EQ_STEP), y - self.tops["eq"] - EQ_TOP
+            if 0 <= i < len(EQ_BANDS) and abs(x - EQ_X - i * EQ_STEP) < 12 and -18 < up < EQ_TALL + 7:
+                return f"band {i}" if up > -7 else f"level {i}"  # level: the number above the slider
         return "move" if y < BAR_H else "grip" if y > self.height - 9 and self.set["playlist"] else None
 
     def slide(self, name, e):
@@ -2352,6 +2410,9 @@ class App:
         elif name == "seek" and self.session:
             self.drag[1] = self.slide(name, e) * self.current.seconds
             self.draw_live()
+        elif name and name.startswith("band "):
+            up = 1 - (e.y / self.scale - self.tops["eq"] - EQ_TOP) / EQ_TALL
+            self.set_band(int(name[5:]), round((2 * max(0, min(1, up)) - 1) * EQ_MOST))
         elif name == "grip":
             room = (self.root.winfo_screenheight() - self.root.winfo_y()) / self.scale - self.tops["playlist"]
             moved = (e.y_root - self.root.winfo_y() - dy) / self.scale
@@ -2368,13 +2429,18 @@ class App:
             self.seek(drag[1])
 
     def double(self, e):
-        if self.hit(e) == "move":
+        name = self.hit(e)
+        if name == "move":
             self.shade()
+        elif name and name.startswith("band "):
+            self.set_band(int(name[5:]), 0)
+        elif name and name.startswith("level "):
+            self.type_band(int(name[6:]))
         else:
             self.press(e)
 
     def key(self, e):
-        if isinstance(e.widget, tk.Entry) or e.state & 0x20000:  # typing, or Alt
+        if isinstance(e.widget, (tk.Entry, str)) or e.state & 0x20000:  # typing (str: that box just closed), or Alt
             return
         ctrl = e.state & 4
         once, repeating = (CTRL_KEYS, CTRL_REPEATING) if ctrl else (KEYS, REPEATING)
@@ -2420,6 +2486,82 @@ class App:
         """What playback should use now."""
         return tuple(self.set["eq_bands"]) if self.set["eq"] else (0,) * len(EQ_BANDS)
 
+    @property
+    def eq_preset(self):
+        return next((name for name, bands in EQ_PRESETS.items() if [*bands] == self.set["eq_bands"]), "Custom")
+
+    def toggle_eq(self):
+        """Open or close the equalizer panel; the sound does not change."""
+        self.set["eq_open"], self.shaded = self.shaded or not self.set["eq_open"], False
+        self.resize()
+
+    def switch_eq(self):
+        self.set["eq"] = not self.set["eq"]
+        self.use_eq()
+
+    def set_eq(self, bands):
+        """All bands at once; choosing a sound also switches the equalizer on."""
+        self.set["eq_bands"], self.set["eq"] = [*bands], self.set["eq"] or any(bands)
+        self.use_eq()
+
+    def set_band(self, i, db):
+        bands = self.set["eq_bands"]
+        if bands[i] == db:
+            return
+        was = self.set["eq"], self.eq_preset
+        self.set["eq_bands"], self.set["eq"] = bands[:i] + [db] + bands[i + 1:], True
+        if not was[0]:
+            return self.use_eq()
+        if self.session:
+            self.session.bands = self.eq_bands()
+        self.draw_band(i)  # only this one, so that dragging stays smooth
+        if self.eq_preset != was[1]:
+            self.draw_button("eq preset")
+
+    def type_band(self, i):
+        """Type a band's level in place of its number."""
+        self.cancel_edit()
+        box = tk.Entry(self.c, font=self.font(9), justify="center", fg=GREEN, bg=self.skin["entry"], bd=0,
+                       insertbackground=GREEN)
+        box.insert(0, self.set["eq_bands"][i])
+        box.select_range(0, "end")
+        x, y = EQ_X + i * EQ_STEP, self.tops["eq"] + 32
+        box.place(x=self.u(x - 14), y=self.u(y - 6.5), width=self.u(28), height=self.u(13))
+        box.bind("<Return>", lambda e: self.finish_band(i))
+        box.bind("<KP_Enter>", lambda e: self.finish_band(i))
+        for event in ("<Escape>", "<FocusOut>"):
+            box.bind(event, lambda e: self.cancel_edit())
+        self.edit = box
+        box.focus_set()
+
+    def finish_band(self, i):
+        """Decimals are rounded, and too much becomes the most there is."""
+        try:
+            db = float(self.edit.get().lower().replace("db", "").replace("\u2212", "-").replace(",", "."))
+            db = round(max(-EQ_MOST, min(EQ_MOST, db)))
+        except ValueError:
+            return self.say(f"Type a number from -{EQ_MOST} to {EQ_MOST}")
+        self.cancel_edit()
+        self.set_band(i, db)
+
+    def use_eq(self):
+        if self.session:
+            self.session.bands = self.eq_bands()
+        if "eq" in self.tops:
+            for i in range(len(EQ_BANDS)):
+                self.draw_band(i)
+            for name in ("eq on", "eq preset"):
+                self.draw_button(name)
+
+    def eq_menu(self):
+        """The presets, below their button."""
+        x, y, _, h, _ = self.places["eq preset"]
+        self.menu, self.preset = tk.Menu(self.root, tearoff=0), tk.StringVar(self.root, self.eq_preset)
+        for name, bands in EQ_PRESETS.items():
+            self.menu.add_radiobutton(label=name, variable=self.preset, value=name,
+                                      command=functools.partial(self.set_eq, bands))
+        self.menu.tk_popup(self.root.winfo_x() + self.u(x), self.root.winfo_y() + self.u(y + h))
+
     def mute(self):
         """Silence playback, or go back to the volume before."""
         before = self.set["volume"]
@@ -2445,6 +2587,7 @@ class App:
                                  command=lambda: self.set_hotkey(self.keys.get()))
         self.menu.add_cascade(label="Record from any program", menu=keys)
         self.menu.add_command(label="Bookmark", accelerator="N", command=self.bookmark)
+        self.menu.add_command(label="Equalizer", accelerator="E", command=self.toggle_eq)
         self.menu.add_command(label="Skins", accelerator="K", command=self.toggle_skins)
         self.menu.add_command(label="Always on top", accelerator="Ctrl+T", command=self.toggle_top)
         self.menu.tk_popup(e.x_root, e.y_root)
