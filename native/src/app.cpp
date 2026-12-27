@@ -732,7 +732,7 @@ void App::erase() {
     TrackId id = selected();
     if (id < 0 || !open(Panel::Playlist) || busy(id)) return;
     Str path = list.at(id).path;
-    if (MessageBoxW(window, (L"Move this file to the Recycle Bin?\n\n" + file_name(path)).c_str(), L"Recorder", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (MessageBoxW(window, (L"Move this file to the Recycle Bin?\n\n" + file_name(path)).c_str(), L"Wasabi", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     Released was = release(id);
     bool gone = false;
     for (int tries = 0; tries < 10 && !(gone = recycle(window, path)); tries++) Sleep(50);
@@ -926,7 +926,7 @@ void App::say(const Str& text) {
     dirty_live();
 }
 void App::name_window() {  // seen in the taskbar
-    Str name = recorder ? L"Recording" : playing ? list.at(current).label() + L" - Recorder" : L"Recorder";
+    Str name = recorder ? L"Recording" : playing ? list.at(current).label() + L" - Wasabi" : L"Wasabi";
     if (name != caption) SetWindowTextW(window, (caption = name).c_str());
     if (taskbar >= 0 && taskbar != live()) taskbar_buttons(window, taskbar = live(), false);
 }
@@ -1474,7 +1474,7 @@ bool App::start(HINSTANCE module) {
     c.lpszClassName = CLASS;
     if (!RegisterClassExW(&c)) return false;
     // WS_SYSMENU and WS_MINIMIZEBOX: the taskbar button can minimize and close
-    window = CreateWindowExW(WS_EX_APPWINDOW, CLASS, L"Recorder", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, 0, 0, 10, 10, nullptr, nullptr, module, nullptr);
+    window = CreateWindowExW(WS_EX_APPWINDOW, CLASS, L"Wasabi", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, 0, 0, 10, 10, nullptr, nullptr, module, nullptr);
     if (!window) return false;
     list.sort = set.sort;
     list.repeat = set.repeat;
@@ -1523,7 +1523,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     if (!wcscmp(line, L"--register")) return !register_files(exe);
     if (!wcscmp(line, L"--unregister")) return !unregister_files();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    SetCurrentProcessExplicitAppUserModelID(L"Workstation.Recorder");
+    SetCurrentProcessExplicitAppUserModelID(L"Workstation.Wasabi");
 
     App it;
     DWORD got = GetEnvironmentVariableW(L"RECORDER_DATA", text, MAX_PATH * 4);  // another settings folder, for tests
@@ -1532,9 +1532,9 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     it.data = Str(text, got) + (testing ? L"" : L"\\Workstation");
     CreateDirectoryW(it.data.c_str(), nullptr);
     auto files = command_line_files();
-    if (!testing && !first_instance(L"Workstation.Recorder")) {
+    if (!testing && !first_instance(L"Workstation.Wasabi")) {
         if (send_to_first(CLASS, files)) return 0;
-        if (!first_instance(L"Workstation.Recorder")) return 1;  // it hangs; otherwise it has just ended, so go on
+        if (!first_instance(L"Workstation.Wasabi")) return 1;  // it hangs; otherwise it has just ended, so go on
     }
     it.out = recordings_dir(folder_of(folder_of(folder_of(exe))) + L"\\.env");
     app = &it;

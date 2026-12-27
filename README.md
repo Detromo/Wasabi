@@ -1,4 +1,4 @@
-# Recorder
+# Wasabi
 
 Voice recorder and small music player in one retro window, with five skins. Records to WAV files named by date and time; plays WAV, MP3, FLAC and OGG.
 
@@ -6,7 +6,7 @@ Voice recorder and small music player in one retro window, with five skins. Reco
 - **PL** opens the playlist: the recordings folder, or any folder you browse to.
 - Right-click the main window to choose the microphone. The CLIP light means the sound was too loud; click it to reset.
 - **GAIN** is the microphone level in Windows (the same one as in Settings > Sound); click the percentage to mute. While you talk normally, the MIC bar should reach about two thirds or more without lighting CLIP. If it stays low at 100%, the microphone itself is weak or blocked.
-- **Ctrl+Alt+R** starts and stops recording from any program while Recorder is open, even minimized. Recorder comes to the front to show it, but your typing stays where it was. Right-click the main window to pick other keys or turn this off.
+- **Ctrl+Alt+R** starts and stops recording from any program while the program is open, even minimized. It comes to the front to show it, but your typing stays where it was. Right-click the main window to pick other keys or turn this off.
 - Click **1x** to change the playback speed, 0.75x to 2x. Voices keep their normal pitch.
 - Click the spectrum to switch to a waveform, or off. Double-click the title bar to shrink the window to a strip.
 
@@ -73,7 +73,7 @@ Press N to mark a moment while recording or playing. Bookmarks show as blue tick
 
 ## Native version
 
-[native/](native) holds the same recorder as one small Windows program that needs no Python. It uses the same settings, bookmarks and recordings, so you can switch either way; run only one at a time. It adds:
+[native/](native) is Wasabi itself: the same recorder as one small Windows program that needs no Python. The older Python version is still here and is called Recorder. Wasabi uses the same settings, bookmarks and recordings, so you can switch either way; run only one at a time. It adds:
 
 - M4A/AAC files, M3U playlists and a queue
 - Dropping files on the window, and "Open with" in Explorer
@@ -103,9 +103,9 @@ Install it from the repo root. No administrator rights:
 powershell -NoProfile -ExecutionPolicy Bypass -File recorder\native\install.ps1
 ```
 
-This points the "Recorder" desktop shortcut at the native version. To undo it, run the same command with `-Uninstall`; run `recorder\install.ps1` to go back to the Python version. If `Recorder.exe` is missing it is built first, which needs LLVM-MinGW: `winget install MartinStorsjo.LLVM-MinGW.UCRT`. After changing the source, run `native\build.ps1`.
+This adds a "Wasabi" desktop shortcut. The "Recorder" shortcut to the Python version stays. To undo it, run the same command with `-Uninstall`. If `Wasabi.exe` is missing it is built first, which needs LLVM-MinGW: `winget install MartinStorsjo.LLVM-MinGW.UCRT`. After changing the source, run `native\build.ps1`.
 
-If sound starts many seconds late just after you open it, Windows is slow to open the speaker. Leave Recorder open: it keeps the speaker ready, so later starts are immediate.
+If sound starts many seconds late just after you open it, Windows is slow to open the speaker. Leave Wasabi open: it keeps the speaker ready, so later starts are immediate.
 
 ## Install (Python version)
 

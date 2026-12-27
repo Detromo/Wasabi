@@ -1,4 +1,4 @@
-# Builds native\Recorder.exe. Needs LLVM-MinGW: winget install MartinStorsjo.LLVM-MinGW.UCRT --scope user
+# Builds native\Wasabi.exe. Needs LLVM-MinGW: winget install MartinStorsjo.LLVM-MinGW.UCRT --scope user
 param([switch]$Debug)
 $ErrorActionPreference = 'Stop'
 $gcc = Get-Command x86_64-w64-mingw32-clang++ -ErrorAction SilentlyContinue
@@ -23,6 +23,6 @@ foreach ($file in Get-ChildItem $src -Include *.c, *.cpp, *.rc -Recurse) {
     if ($LASTEXITCODE -ne 0) { throw "Could not compile $($file.Name)" }
 }
 $strip = if ($Debug) { @() } else { '-flto', '-Os', '-s' }
-& "$bin\clang++.exe" @objects @strip -static -municode -mwindows '-Wl,--gc-sections' -o "$PSScriptRoot\Recorder.exe" -lgdiplus -lgdi32 -lmsimg32 -luser32 -lole32 -loleaut32 -lshell32 -lshlwapi -ldwmapi -lcomdlg32 -ladvapi32 -luuid -lpropsys -lcomctl32
-if ($LASTEXITCODE -ne 0) { throw 'Could not link. Is Recorder still running?' }
-"Built $PSScriptRoot\Recorder.exe ($([math]::Round((Get-Item "$PSScriptRoot\Recorder.exe").Length / 1KB)) KB)"
+& "$bin\clang++.exe" @objects @strip -static -municode -mwindows '-Wl,--gc-sections' -o "$PSScriptRoot\Wasabi.exe" -lgdiplus -lgdi32 -lmsimg32 -luser32 -lole32 -loleaut32 -lshell32 -lshlwapi -ldwmapi -lcomdlg32 -ladvapi32 -luuid -lpropsys -lcomctl32
+if ($LASTEXITCODE -ne 0) { throw 'Could not link. Is Wasabi still running?' }
+"Built $PSScriptRoot\Wasabi.exe ($([math]::Round((Get-Item "$PSScriptRoot\Wasabi.exe").Length / 1KB)) KB)"

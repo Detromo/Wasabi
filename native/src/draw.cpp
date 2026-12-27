@@ -322,7 +322,7 @@ void App::draw_main(HDC dc) {
     int left_over = set.remaining && playing ? int(list.at(current).seconds) - drawn_second : -1, value = left_over >= 0 ? left_over : drawn_second;
     wchar_t clock[24];
     swprintf(clock, 24, L"%02d:%02d", value / 60, value % 60);
-    if (seen(*this, dc, {0, 0, float(W), float(BAR_H)})) art.text(dc, s.name_at.x, s.name_at.y, L"RECORDER", s.brand, 10, s.name_align);
+    if (seen(*this, dc, {0, 0, float(W), float(BAR_H)})) art.text(dc, s.name_at.x, s.name_at.y, L"WASABI", s.brand, 10, s.name_align);
     if (shaded) return art.text(dc, 80, 11 - s.flat, (recorder ? L"REC  " : left_over >= 0 ? L"-" : L"") + Str(clock), s.strip, 11);
     for (auto& l : s.labels) if (seen(*this, dc, {l.x, l.y - 6, 32, 12})) art.text(dc, l.x, l.y, l.text, s.text, s.label);
     Str digits = clock;

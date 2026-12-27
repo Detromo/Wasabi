@@ -15,11 +15,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "Recorder"
+            VALUE "FileDescription", "Wasabi"
             VALUE "FileVersion", "2.0.0"
-            VALUE "InternalName", "Recorder"
-            VALUE "OriginalFilename", "Recorder.exe"
-            VALUE "ProductName", "Recorder"
+            VALUE "InternalName", "Wasabi"
+            VALUE "OriginalFilename", "Wasabi.exe"
+            VALUE "ProductName", "Wasabi"
             VALUE "ProductVersion", "2.0.0"
         END
     END

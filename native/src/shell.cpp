@@ -348,7 +348,7 @@ bool MicLevel::muted() const { return me->muted; }
 
 // ---- file associations
 
-#define PROG_ID L"Workstation.Recorder.Audio"
+#define PROG_ID L"Workstation.Wasabi.Audio"
 constexpr const wchar_t* TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac"};
 
 struct Entry {
@@ -360,20 +360,20 @@ struct Entry {
 };
 
 struct Registration {
-    Str base, home, by_name;  // by_name: a key that another program called Recorder.exe would use too
+    Str base, home, by_name;  // by_name: a key that another program called Wasabi.exe would use too
     std::vector<Entry> entries;
 
     Registration(const Str& root, const Str& exe)
-        : base(root), home(root + L"\\Workstation\\Recorder"), by_name(root + L"\\Classes\\Applications\\Recorder.exe") {
+        : base(root), home(root + L"\\Workstation\\Wasabi"), by_name(root + L"\\Classes\\Applications\\Wasabi.exe") {
         Str classes = root + L"\\Classes\\", able = home + L"\\Capabilities", icon = exe + L",0";
         entries.push_back({classes + PROG_ID, L"", L"Audio file"});
-        entries.push_back({by_name, L"FriendlyAppName", L"Recorder"});
+        entries.push_back({by_name, L"FriendlyAppName", L"Wasabi"});
         for (const Str& key : {classes + PROG_ID, by_name}) {
             entries.push_back({key + L"\\DefaultIcon", L"", icon});
             entries.push_back({key + L"\\shell\\open", L"MultiSelectModel", L"Player"});  // more than 15 files at once
             entries.push_back({key + L"\\shell\\open\\command", L"", L"\"" + exe + L"\" \"%1\""});
         }
-        entries.push_back({able, L"ApplicationName", L"Recorder"});
+        entries.push_back({able, L"ApplicationName", L"Wasabi"});
         entries.push_back({able, L"ApplicationDescription", L"Voice recorder and music player"});
         entries.push_back({able, L"ApplicationIcon", icon});
         for (auto type : TYPES) {
@@ -381,7 +381,7 @@ struct Registration {
             entries.push_back({classes + type + L"\\OpenWithProgids", PROG_ID, L"", REG_NONE});
             entries.push_back({able + L"\\FileAssociations", type, PROG_ID});
         }
-        entries.push_back({root + L"\\RegisteredApplications", L"Workstation.Recorder", able});
+        entries.push_back({root + L"\\RegisteredApplications", L"Workstation.Wasabi", able});
     }
 
     bool shared(const Str& key) const { return !key.compare(0, by_name.size(), by_name); }
@@ -456,7 +456,7 @@ bool register_files(const Str& exe, const wchar_t* root) {
     read_text(now.home, L"Exe", before);
     read_text(now.home, L"Created", created);
     if (created.empty()) created = L"|";
-    // Leave Applications\Recorder.exe alone if somebody else made it or took it over.
+    // Leave Applications\Wasabi.exe alone if somebody else made it or took it over.
     bool shared_is_ours = !key_exists(now.by_name);
     if (!shared_is_ours && in_list(created, now.by_name)) {
         Str command;
@@ -476,7 +476,7 @@ bool register_files(const Str& exe, const wchar_t* root) {
 
 bool unregister_files(const wchar_t* root) {
     if (root && !*root) return false;
-    Str base = root ? root : L"Software", home = base + L"\\Workstation\\Recorder", exe, created;
+    Str base = root ? root : L"Software", home = base + L"\\Workstation\\Wasabi", exe, created;
     if (!read_text(home, L"Created", created)) return true;  // not registered
     read_text(home, L"Exe", exe);
     Registration old(base, exe);
