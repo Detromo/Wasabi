@@ -287,11 +287,15 @@ class Tests(WindowTest):
 @contextlib.contextmanager
 def held_hotkeys():
     """Keeps Wasabi's default global keys to this test, so that the copy cannot have them: otherwise a press by the
-    person at the PC could start it recording. A key another program has is safe already."""
+    person at the PC could start it recording. A key another program has is safe already; any other refusal fails."""
     keys = [(3, ord("R"))] + [(0, media) for media in (0xB3, 0xB2, 0xB1, 0xB0)]  # Ctrl+Alt+R, the media keys
-    held = [i for i, (modifiers, key) in enumerate(keys, 1)
-            if drive.user32.RegisterHotKey(None, i, modifiers | 0x4000, key)]
+    held = []
     try:
+        for i, (modifiers, key) in enumerate(keys, 1):
+            if drive.user32.RegisterHotKey(None, i, modifiers | 0x4000, key):
+                held.append(i)
+            elif (code := drive.ctypes.get_last_error()) != 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
+                raise Failed(f"could not hold global key {key:#x}: Windows error {code}")
         yield
     finally:
         for i in held:

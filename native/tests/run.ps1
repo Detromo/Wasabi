@@ -3,7 +3,7 @@
 #   -Set slow  builds a test copy of Wasabi and drives it through its window (needs Python, an unlocked screen and a
 #              speaker), tests the file registration in a test registry key, and prints size, memory and CPU
 # Builds into native\build\test; test files go to a new temp folder. Never touches Wasabi.exe. What a stopped run left
-# behind (%TEMP%\wasabi ui *, HKCU\Software\WasabiTest-*) is removed at the start and the end.
+# behind (test folders and notes in %TEMP%, HKCU\Software\WasabiTest-*) is removed at the start and the end.
 param([string]$Set = 'fast')
 $ErrorActionPreference = 'Stop'
 if ($Set -notin 'fast', 'slow') { throw "Unknown test set '$Set'. There are: fast, slow" }
@@ -44,16 +44,29 @@ function Remove-Folder([IO.DirectoryInfo]$folder) {  # a link inside is removed 
     }
     $folder.Delete()
 }
-function Remove-Leftovers {  # of runs that were stopped half way; only these two names, directly in TEMP and in Software
+function Remove-Leftovers {  # of runs that were stopped half way; only names made here, directly in TEMP and in Software
     $temp = [IO.DirectoryInfo][IO.Path]::GetTempPath()
-    foreach ($folder in $temp.GetDirectories('wasabi ui *')) {
-        if ($folder.Name -notlike 'wasabi ui *' -or $folder.Parent.FullName.TrimEnd('\') -ne $temp.FullName.TrimEnd('\') -or
-            $folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-        try { Remove-Folder $folder } catch { Write-Host "Could not remove the old test folder $($folder.FullName)" }
+    $link = [IO.FileAttributes]::ReparsePoint
+    # The names as made by tempfile.mkdtemp in drive.py, by this script and by shell_test.cpp
+    foreach ($kind in @{ prefix = 'wasabi ui '; made = '[a-z0-9_]{8}' }, @{ prefix = 'wasabi test '; made = '[0-9a-f]{32}' }) {
+        foreach ($folder in $temp.GetDirectories("$($kind.prefix)*")) {
+            if ($folder.Name -cnotmatch "^$($kind.prefix)$($kind.made)`$" -or $folder.Attributes -band $link) { continue }
+            # Renamed first, which Windows refuses while something in it is in use: then nothing in it is touched. The
+            # new name has the same form, so that a later run finds what could not be deleted.
+            $length = if ($kind.prefix -eq 'wasabi ui ') { 8 } else { 32 }
+            try {
+                $folder.MoveTo((Join-Path $temp.FullName "$($kind.prefix)$([guid]::NewGuid().ToString('N').Substring(0, $length))"))
+                Remove-Folder $folder
+            } catch { Write-Host "Left the old test folder $($folder.FullName), which is in use or cannot be removed" }
+        }
+    }
+    foreach ($file in $temp.GetFiles('wasabi note *')) {
+        if ($file.Name -cnotmatch '^wasabi note [0-9a-f]{32}\.txt$' -or $file.Attributes -band $link) { continue }
+        try { $file.Delete() } catch { Write-Host "Could not remove the old test note $($file.FullName)" }
     }
     $software = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software', $true)
     foreach ($key in $software.GetSubKeyNames()) {
-        if ($key -notlike 'WasabiTest-*') { continue }
+        if ($key -cnotmatch '^WasabiTest-[0-9]+-[0-9]+$') { continue }
         try { $software.DeleteSubKeyTree($key) } catch { Write-Host "Could not remove the old test key HKCU\Software\$key" }
     }
     $software.Close()
@@ -155,11 +168,12 @@ if ($Set -eq 'slow') {
     # With the real USERPROFILE and APPDATA again: these watch that the user's own folders stay as they were
     $note = Join-Path ([IO.Path]::GetTempPath()) "wasabi note $([guid]::NewGuid().ToString('N')).txt"
     $env:WASABI_TEST_NOTE = $note
+    $env:WASABI_TEST_PARENT = $PID  # drive.py ends Python, and so the test copy, if this process is killed
     foreach ($script in @(@{ name = 'ui_test'; limit = 600 }, @{ name = 'measure'; limit = 180 })) {
         $arguments = '-B', "$PSScriptRoot\$($script.name).py", "$out\app\Wasabi.exe"
         if (-not (Test-Program $script.name $python $arguments $script.limit)) { $failed += $script.name }
     }
-    $env:WASABI_TEST_NOTE = $null
+    $env:WASABI_TEST_NOTE = $env:WASABI_TEST_PARENT = $null
     if (Test-Path -LiteralPath $note) {
         $unchecked += " - " + ((Get-Content -LiteralPath $note) -join ', ')
         Remove-Item -LiteralPath $note

@@ -42,6 +42,7 @@ _declare(user32, "GetForegroundWindow", wintypes.HWND)
 _declare(user32, "FindWindowW", wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
 _declare(kernel32, "CreateProcessW", wintypes.BOOL, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
          wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p)
+_declare(kernel32, "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 _declare(kernel32, "ResumeThread", wintypes.DWORD, wintypes.HANDLE)
 _declare(kernel32, "TerminateProcess", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
 _declare(kernel32, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
@@ -136,6 +137,24 @@ def _kill_with_us():
 
 
 _JOB = _kill_with_us()
+
+
+def _end_with(parent):
+    """Ends this process, and with it the job and the test copies, when the process with this id ends: run.ps1 names
+    itself, and killing it would not otherwise stop Python."""
+    handle = kernel32.OpenProcess(0x00100000, False, parent)  # SYNCHRONIZE
+    if not handle:
+        sys.exit(f"Refusing to start: cannot watch the test run that started this (Windows error {ctypes.get_last_error()})")
+
+    def watch():
+        if kernel32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0:  # INFINITE
+            os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+if os.environ.get("WASABI_TEST_PARENT"):
+    _end_with(int(os.environ["WASABI_TEST_PARENT"]))
 
 
 def desktop_name(desktop):
