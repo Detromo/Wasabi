@@ -471,6 +471,7 @@ public:
         restart(0);
     }
     int source_channels() const override { return raw->channels; }
+    bool broken() const override { return raw->broken; }
 
     int read(float* out, int frames) override {
         if (rate != raw->rate) return resample(out, frames);
@@ -860,7 +861,7 @@ class Engine {
             }
             if (!ended) continue;
             if (stretch.on) { flush(); continue; }
-            if (!next.file || join_at >= 0 || first >= 0) return done;
+            if (!next.file || join_at >= 0 || first >= 0 || now.file->broken()) return done;  // broken: the player says so
             before = std::move(now), now = std::move(next);
             next = {};
             frame = 0, ended = false, join_at = made + done;
@@ -1364,8 +1365,8 @@ struct Worker final : Shared {
             double left = (double(speaker->written) - here) * 1000 / RATE;
             if (!end_by) end_by = GetTickCount64() + ULONGLONG(left) + 1000;
             if (left <= 0 || GetTickCount64() > end_by) {
-                bool nothing = engine.empty && !now.target;
-                return report(nothing ? AUDIO_BAD_FILE : AUDIO_END), INFINITE;
+                bool bad = (engine.empty && !now.target) || (engine.now.file && engine.now.file->broken());
+                return report(bad ? AUDIO_BAD_FILE : AUDIO_END), INFINITE;
             }
             sleep = std::min(left, 500.);
         } else {
@@ -1922,6 +1923,7 @@ Str save_clip(const Str& source, double start, double end, bool remove, bool boo
         return out.write(s, n);
     }) && out.header();
     if (!ok) error = system_text(GetLastError());
+    else if (file->broken()) error = L"part of the file cannot be read", ok = false;  // the end would be missing
     else if (!out.bytes) error = L"nothing would be left";
     ok = ok && out.bytes;
     out.close();

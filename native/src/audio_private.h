@@ -6,6 +6,7 @@
 
 struct Raw {  // one open file, in its own sample rate and channels
     int rate = 0, channels = 0;
+    bool broken = false;  // part of the file could not be read: the end that read() found is not the real one
     virtual ~Raw() = default;
     virtual int read(float* out, int frames) = 0;  // may give fewer than asked; 0: end
     virtual bool seek(long long frame) = 0;        // past the end is fine: read() then gives 0

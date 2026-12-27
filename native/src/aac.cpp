@@ -13,6 +13,7 @@
 #include <math.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 
@@ -69,6 +70,7 @@ struct Layout {  // what the headers say
     std::vector<unsigned char> config; // AudioSpecificConfig
     long long sizes_at = 0, chunks_at = 0, groups_at = 0;  // tables of an MP4 file
     bool wide = false;                 // 64-bit places
+    long long index_at = -1;           // of a file in fragments: where the index after its sound starts
     std::vector<unsigned> places;      // of every frame
     std::vector<unsigned short> sizes;
 };
@@ -86,6 +88,7 @@ void boxes(FILE* f, long long from, long long to, Layout& all, Layout& track, un
         if (size == 0) size = to - from;
         if (size < body || size > to - from) return void(all.damaged = true);
         auto is = [&](const char* name) { return !memcmp(head + 4, name, 4); };
+        if (!depth && (is("moof") || is("mdat"))) all.index_at = -1;  // sound follows: that index was not at the end
         unsigned char d[512] = {};
         auto load = [&] { return int(fread(d, 1, size_t(std::min<long long>(sizeof d, size - body)), f)); };
         long long inside = from + body, end = from + size;
@@ -106,6 +109,8 @@ void boxes(FILE* f, long long from, long long to, Layout& all, Layout& track, un
             bool damaged = all.damaged;  // what is in here only gives the length, so a bad box here does not spoil the file
             boxes(f, inside, end, all, track, movie_scale, depth + 1);
             all.damaged = damaged;
+        } else if (is("mfra") && !depth) {
+            all.index_at = from;
         } else if (is("tkhd")) {
             if (load() >= 24) track.id = big(d + (d[0] ? 20 : 12));
         } else if (is("trex")) {
@@ -283,16 +288,27 @@ Layout layout(const Str& path, bool index = false) {
 struct Part final : IStream {
     LONG refs = 1;
     FILE* file;
+    SRWLOCK lock = SRWLOCK_INIT;  // for closing the file under a call that was given up
     long long size, at = 0;
-    explicit Part(FILE* f) : file(f) {
+    std::atomic<unsigned> reads{0};  // finished, and whether one is going on: for the time limit below
+    std::atomic<bool> reading{false};
+    // end: if not negative, the file is taken to end there. This hides the index of a file in fragments: Media Foundation
+    // can wait for ever on a damaged one, and then opens no other file until the program restarts. It plays without it.
+    Part(FILE* f, long long end) : file(f) {
         _fseeki64(f, 0, SEEK_END);
         size = _ftelli64(f);
+        if (end >= 0) size = std::min(size, end);
     }
     ULONG __stdcall AddRef() override { return ULONG(InterlockedIncrement(&refs)); }
     ULONG __stdcall Release() override {
         LONG left = InterlockedDecrement(&refs);
-        if (!left) fclose(file), delete this;
+        if (!left) close(), delete this;
         return ULONG(left);
+    }
+    void close() {
+        AcquireSRWLockExclusive(&lock);
+        if (file) fclose(file), file = nullptr;
+        ReleaseSRWLockExclusive(&lock);
     }
     HRESULT __stdcall QueryInterface(REFIID id, void** to) override {
         bool ok = id == IID_IUnknown || id == IID_IStream || id == IID_ISequentialStream;
@@ -302,7 +318,11 @@ struct Part final : IStream {
     }
     HRESULT __stdcall Read(void* to, ULONG want, ULONG* got) override {
         size_t n = size_t(std::clamp<long long>(size - at, 0, want));
-        n = _fseeki64(file, at, SEEK_SET) ? 0 : fread(to, 1, n, file);
+        reading = true;
+        AcquireSRWLockExclusive(&lock);
+        n = !file || _fseeki64(file, at, SEEK_SET) ? 0 : fread(to, 1, n, file);
+        ReleaseSRWLockExclusive(&lock);
+        reading = false, reads++;
         at += n;
         if (got) *got = ULONG(n);
         return n || !want ? S_OK : STG_E_READFAULT;  // with "nothing more", the reader waits for ever in a damaged file
@@ -488,30 +508,36 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
     }
 };
 
-struct Other final : Base {  // Media Foundation's own reader
-    bool started = false;
-    bool ended = false;  // jumped past the end: the reader stays where it was, and must not be asked
+// Media Foundation's objects. A call to them runs on a thread of its own, because on some damaged files it never
+// returns, although it was given all it asked for. Then they are left to that thread, which keeps this alive.
+struct Source {
+    Part* part = nullptr;
     IMFSourceReader* reader = nullptr;
+    IMFSample* sample = nullptr;  // what the last ReadSample gave, with flags and time
+    DWORD flags = 0;
+    LONGLONG time = 0;
+    HRESULT result = E_FAIL;  // of the last call
+    bool started = false, missing = false;
+    int rate = 0, channels = 0;
 
-    using Base::Base;
-    ~Other() override {
-        drop();
-        if (reader) reader->Release();
-        if (started) media.shutdown();
+    void close() {
+        if (sample) sample->Release(), sample = nullptr;
+        if (reader) reader->Release(), reader = nullptr;
+        if (started) media.shutdown(), started = false;
     }
-    bool open() {
+    ~Source() {
+        close();
+        if (part) part->Release();
+    }
+    bool open(bool mp4) {
         if (FAILED(media.startup(MF_VERSION, MFSTARTUP_LITE))) return missing = true, false;
         started = true;
-        FILE* f = open_file(path);
-        if (!f) return false;
-        Com<IStream> part;
-        part.p = new Part(f);
         Com<IMFByteStream> file;
         Com<IMFAttributes> about;
         Com<IMFMediaType> want, got;
         const DWORD audio = DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
-        if (FAILED(media.stream(part.p, &file)) || FAILED(file->QueryInterface(IID_IMFAttributes, reinterpret_cast<void**>(&about)))) return false;
-        about->SetString(MF_BYTESTREAM_CONTENT_TYPE, plan.mp4 ? L"audio/mp4" : L"audio/x-ms-wma");
+        if (FAILED(media.stream(part, &file)) || FAILED(file->QueryInterface(IID_IMFAttributes, reinterpret_cast<void**>(&about)))) return false;
+        about->SetString(MF_BYTESTREAM_CONTENT_TYPE, mp4 ? L"audio/mp4" : L"audio/x-ms-wma");
         if (FAILED(media.reader(file.p, nullptr, &reader)) || FAILED(media.media_type(&want))) return false;
         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -521,15 +547,89 @@ struct Other final : Base {  // Media Foundation's own reader
             FAILED(reader->GetCurrentMediaType(audio, &got)) || FAILED(got->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &r)) ||
             FAILED(got->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &c)) || !r || !c || c > 8) return false;
         rate = int(r), channels = int(c);
+        return true;
+    }
+};
+
+// Runs a call and waits for it. The limit is for time in which nothing is read from the file, so a slow disk or network
+// drive is not cut off; counted in waits, so that the computer sleeping does not use it up. False: it was given up.
+// The call runs at least at the caller's priority: on a busy computer it would else fall behind the one waiting for it.
+// The player waits above normal and gets 3 s, within the 5 s that the window waits for it; other callers 10 s.
+template <class F> bool answered(const std::shared_ptr<Source>& source, F call) {
+    struct Job {
+        std::shared_ptr<Source> source;
+        F call;
+        int priority;
+        HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // closed by whoever leaves last
+        ~Job() { CloseHandle(done); }
+    };
+    const int priority = GetThreadPriority(GetCurrentThread());
+    std::shared_ptr<Job> job(new Job{source, call, priority});
+    auto run = [](void* p) -> DWORD {
+        std::unique_ptr<std::shared_ptr<Job>> handed(static_cast<std::shared_ptr<Job>*>(p));
+        Job& job = **handed;
+        bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        const int was = GetThreadPriority(GetCurrentThread());  // the thread is Windows': give it back as it was
+        if (job.priority > was) SetThreadPriority(GetCurrentThread(), job.priority);
+        job.call(*job.source);
+        SetThreadPriority(GetCurrentThread(), was);
+        job.source.reset();  // if the call was given up, this is the last owner: it must let go while there is COM
+        SetEvent(job.done);
+        handed.reset();
+        if (com) CoUninitialize();
+        return 0;
+    };
+    auto handed = new std::shared_ptr<Job>(job);
+    if (!QueueUserWorkItem(run, handed, WT_EXECUTELONGFUNCTION)) return delete handed, false;
+    unsigned reads = source->part->reads;
+    for (int quiet = 0, limit = priority > THREAD_PRIORITY_NORMAL ? 30 : 100; quiet < limit;) {  // in 100 ms
+        if (WaitForSingleObject(job->done, 100) == WAIT_OBJECT_0) return true;
+        unsigned now = source->part->reads;
+        quiet = now != reads || source->part->reading ? 0 : quiet + 1;
+        reads = now;
+    }
+    return false;
+}
+
+struct Other final : Base {  // Media Foundation's own reader
+    bool ended = false;  // jumped past the end: the reader stays where it was, and must not be asked
+    std::shared_ptr<Source> source = std::make_shared<Source>();  // empty once a call was given up
+
+    using Base::Base;
+    ~Other() override {
+        drop();
+        if (source && source->part) ask([](Source& s) { s.close(), s.part->close(); });
+    }
+    template <class F> bool ask(F call) {
+        if (source && answered(source, call)) return true;
+        if (source) source->part->close();  // the file must not stay open until the program ends
+        source.reset();
+        broken = true;
+        return false;
+    }
+    bool open() {
+        FILE* f = open_file(path);
+        if (!f) return false;
+        source->part = new Part(f, plan.index_at);
+        bool mp4 = plan.mp4;
+        if (!ask([mp4](Source& s) { s.result = s.open(mp4) ? S_OK : E_FAIL; })) return false;
+        if (source->missing) missing = true;
+        if (FAILED(source->result)) return false;
+        rate = source->rate, channels = source->channels;
         return measured() && (!skip || seek(0));
     }
     bool next(long long* at = nullptr) override {
         drop();
         while (!ended) {
-            DWORD flags = 0;
-            LONGLONG time = 0;
+            if (!ask([](Source& s) {
+                    s.result = s.reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &s.flags, &s.time, &s.sample);
+                })) return false;
             Com<IMFSample> sample;
-            if (FAILED(reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, &time, &sample))) return false;
+            std::swap(sample.p, source->sample);
+            DWORD flags = source->flags;
+            LONGLONG time = source->time;
+            if (FAILED(source->result)) return broken = true, false;
+            if (flags & MF_SOURCE_READERF_ERROR) broken = true;
             if (sample.p) {
                 IMFMediaBuffer* all;
                 if (FAILED(sample->ConvertToContiguousBuffer(&all)) || !take(all)) return false;
@@ -544,13 +644,15 @@ struct Other final : Base {  // Media Foundation's own reader
     bool seek(long long to) override {
         to += skip;
         if (to >= place && to - place < left) return trim(to - place), place = to, true;
+        if (!source) return drop(), place = to, true;  // given up: no more sound
         long long at = 0, early = plan.mp4 ? 4 * 2048 : rate * 3 / 2;
         for (int tries = 0; tries < 4; tries++, early *= 3) {  // WMA can land behind the place asked for
             PROPVARIANT time{};
             time.vt = VT_I8, time.hVal.QuadPart = LONGLONG(double(std::max(0ll, to - early)) * 1e7 / rate);
             drop();
             place = to;
-            ended = FAILED(reader->SetCurrentPosition(GUID_NULL, time));  // past the end
+            if (!ask([time](Source& s) { s.result = s.reader->SetCurrentPosition(GUID_NULL, time); })) return true;
+            ended = FAILED(source->result);  // past the end
             if (!next(&at)) return true;
             if (!plan.mp4) at = (at + 255) / 256 * 256;  // its times are cut to whole ms; its blocks are 256 frames or a multiple
             // The index at the end of a file in fragments, as Windows writes it, can be a frame early

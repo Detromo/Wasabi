@@ -341,6 +341,133 @@ static void format(const Str& path, const char* what, int frames, double allowed
     check_that(file->read(piece, 1024) == 0, "no sound past the end", __LINE__);
 }
 
+// Ends the test with the case's name if it is still going after 20 s: a hang must not pass for a slow run.
+struct Watch {
+    std::string what;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr), thread;
+    explicit Watch(const std::string& w) : what(w) {
+        thread = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            Watch* w = static_cast<Watch*>(p);
+            if (WaitForSingleObject(w->done, 20000) != WAIT_TIMEOUT) return 0;
+            printf("FAIL %s: hung\n", w->what.c_str());
+            fflush(stdout);
+            ExitProcess(1);
+        }, this, 0, nullptr);
+    }
+    ~Watch() {
+        SetEvent(done);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread), CloseHandle(done);
+    }
+};
+
+// Damage that once made Media Foundation wait for ever while opening: the version of the index at the end of a file in
+// fragments.
+static void damaged_index(const Str& good) {
+    std::string bad = get(good);
+    size_t at = bad.rfind("tfra");
+    CHECK(at != std::string::npos && at + 4 < bad.size(), "the fragmented MP4 to end with an index");
+    if (at == std::string::npos || at + 4 >= bad.size()) return;
+    bad[at + 4] = char(178);
+    Str path = dir + L"\\damaged index.mp4";
+    put(path, bad);
+    Watch watch("fragmented MP4 with a damaged index");
+    auto file = Decoder::open(path, 2);
+    CHECK(file && decode_all(*file).size() / 2 >= size_t(TONE), "a file with a damaged index to play all the same");
+}
+
+// Everything after the index used to be cut off, although sound can follow it: the index moved to the middle.
+static void moved_index(const Str& good) {
+    std::string whole = get(good);
+    size_t at = whole.rfind("mfra"), middle = 0;
+    for (int i = 0; i < 3 && middle != std::string::npos; i++) middle = whole.find("moof", middle + 1);
+    CHECK(at != std::string::npos && at > 4 && middle != std::string::npos && middle < at, "the fragmented MP4 to have fragments and an index");
+    if (at == std::string::npos || middle == std::string::npos || middle >= at) return;
+    const std::string index = whole.substr(at - 4);
+    whole.resize(at - 4);
+    whole.insert(middle - 4, index);
+    Str path = dir + L"\\moved index.mp4";
+    put(path, whole);
+    Watch watch("fragmented MP4 with the index in the middle");
+    auto file = Decoder::open(path, 2);
+    CHECK(file && decode_all(*file).size() / 2 >= size_t(TONE), "a file with its index in the middle to play fully");
+}
+
+static int files_like(const Str& pattern) {
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(pattern.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    do n++; while (FindNextFileW(search, &found));
+    FindClose(search);
+    return n;
+}
+
+// A clip of a file that can only partly be read must not pass for saved.
+static void broken_clips(const Str& path) {
+    const std::string original = get(path);
+    const int before = files_like(dir + L"\\*");
+    struct Cut { double start, end; bool remove, boost; const char* what; };
+    for (const Cut& c : {Cut{1.5, 2, true, false, "cutting a part out"}, Cut{1.5, 2, true, true, "cutting a part out, boosted"},
+                         Cut{0.5, 2.9, false, false, "a clip"}, Cut{2.5, 2.9, false, true, "a boosted clip past the damage"}}) {
+        Watch watch(std::string("damaged frame length: ") + c.what);
+        Str error, saved = save_clip(path, c.start, c.end, c.remove, c.boost, error);
+        char text[200];
+        snprintf(text, sizeof text, "%s: an error that part of the file cannot be read", c.what);
+        that(saved.empty() && error == L"part of the file cannot be read", text, __FILE__, __LINE__);
+        if (!saved.empty()) DeleteFileW(saved.c_str());
+    }
+    CHECK(files_like(dir + L"\\*") == before, "no clip and no unfinished file to be left behind");
+    CHECK(get(path) == original, "the damaged original to stay byte for byte the same");
+}
+
+// Playing must not go on into the next file as if this one had ended: the player then says that it cannot be read.
+static void broken_play(const Str& bad, const Str& good) {
+    Watch watch("playing a file with a damaged frame length");
+    auto engine = std::make_unique<Engine>();
+    engine->now.source.token = 1, engine->next.source.token = 2;
+    engine->now.file = Decoder::open(bad, 2), engine->next.file = Decoder::open(good, 2);
+    CHECK(engine->now.file && engine->next.file, "both files to open");
+    if (!engine->now.file || !engine->next.file) return;
+    engine->jump(0);
+    std::vector<float> block(2048);
+    for (int i = 0; i < 1000 && engine->join_at < 0 && engine->render(block.data(), 1024) > 0; i++) {}
+    CHECK(engine->join_at < 0 && engine->now.source.token == 1 && engine->now.file->broken(), "a broken file not to be joined to the next");
+}
+
+// Damage that once made Media Foundation wait for ever after a jump: how long one sound frame in the fourth fragment
+// lasts. The program has to give up on it, and open other files as before.
+static void damaged_length(const Str& good) {
+    std::string bad = get(good);
+    size_t at = 0;
+    for (int i = 0; i < 4 && at != std::string::npos; i++) at = bad.find("moof", at + 1);
+    if (at != std::string::npos) at = bad.find(std::string("\0\0\4\0", 4), at + 200);  // 1024, as written for every frame
+    CHECK(at != std::string::npos, "the fragmented MP4 to have a fourth fragment with frame lengths");
+    if (at == std::string::npos) return;
+    bad[at] = char(195);
+    Str path = dir + L"\\damaged length.mp4";
+    put(path, bad);
+    // Above normal, as the player is: a call is then given up sooner, so that this does not take long
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    broken_clips(path);
+    broken_play(path, good);
+    Watch watch("fragmented MP4 with a damaged frame length");
+    auto file = Decoder::open(path, 2);
+    CHECK(bool(file), "a file with a damaged frame length to open");
+    if (!file) return;
+    size_t count = decode_all(*file).size() / 2;
+    CHECK(count > 0 && count < size_t(TONE), "what comes before the damaged frame to play");
+    float piece[2048];
+    CHECK(file->seek(0) && file->read(piece, 1024) >= 0, "a jump in a file that was given up to be survived");
+    HANDLE alone = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);  // shared with nobody
+    CHECK(alone != INVALID_HANDLE_VALUE, "a file that was given up to be let go of");
+    if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
+    file.reset();
+    auto next = Decoder::open(good, 2);
+    CHECK(next && decode_all(*next).size() / 2 >= size_t(TONE) && !next->broken(), "the next file to play as before");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+}
+
 // Cut off and damaged copies must neither crash, hang nor produce endless sound.
 static void damaged(const Str& good, const char* what) {
     const std::string whole = get(good);
@@ -357,7 +484,9 @@ static void damaged(const Str& good, const char* what) {
         copies.push_back(bad);
     }
     size_t most = 0;
-    for (const std::string& copy : copies) {
+    for (size_t i = 0; i < copies.size(); i++) {
+        const std::string& copy = copies[i];
+        Watch watch(std::string(what) + ": damaged copy " + std::to_string(i));
         put(path, copy);
         file_seconds(path);
         auto file = Decoder::open(path, 2);
@@ -459,6 +588,33 @@ static Made encode(const Str& path, const GUID& codec, const GUID* container) {
     return made;
 }
 
+// The end of a healthy file, and a jump past it, are not damage; and it is let go of as soon as it is closed.
+static void healthy(const Str& path, const char* what) {
+    Watch watch(std::string(what) + ": healthy");
+    Str error;
+    auto file = Decoder::open(path, 2);
+    if (!file) return;
+    decode_all(*file);
+    float piece[2048];
+    file->seek(1000000000), file->read(piece, 1024);
+    char text[200];
+    snprintf(text, sizeof text, "%s: the end of the file, or a jump past it, not to count as damage", what);
+    that(!file->broken(), text, __FILE__, __LINE__);
+    snprintf(text, sizeof text, "%s: a part past the end to leave nothing", what);
+    that(save_clip(path, 10, 11, false, true, error).empty() && error == L"nothing would be left", text, __FILE__, __LINE__);
+    int held = 0;
+    for (int i = 0; i < 30; i++) {
+        file = Decoder::open(path, 2);
+        if (file) file->read(piece, 1024);
+        file.reset();
+        HANDLE alone = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);  // shared with nobody
+        if (alone == INVALID_HANDLE_VALUE) held++;
+        else CloseHandle(alone);
+    }
+    snprintf(text, sizeof text, "%s: the file to be let go of when it is closed (held %d of 30 times)", what, held);
+    that(!held, text, __FILE__, __LINE__);
+}
+
 // Not tested here: HE-AAC, and M4A tags for gapless length other than the committed sample's.
 static void made_formats(const Str& folder) {
     struct Want { const wchar_t* name; const char* what; GUID codec; const GUID* container; double allowed; bool any_start; };
@@ -482,7 +638,9 @@ static void made_formats(const Str& folder) {
         that(made == Made::yes, text, __FILE__, __LINE__);
         if (made != Made::yes) continue;
         format(path, w.what, TONE, w.allowed, 2, w.any_start);
+        healthy(path, w.what);
         damaged(path, w.what);
+        if (w.container == &FRAGMENTED_MP4) moved_index(path), damaged_index(path), damaged_length(path);
     }
     if (com) CoUninitialize();
 }

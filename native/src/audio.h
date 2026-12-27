@@ -25,6 +25,7 @@ public:
     virtual ~Decoder() = default;                                    // closes the file at once
     virtual int read(float* out, int frames) = 0;                    // fewer than asked: end of file
     virtual bool seek(long long frame) = 0;                          // sample-accurate
+    virtual bool broken() const = 0;  // part of the file could not be read, so 0 from read() was not its end
     virtual int source_channels() const = 0;
 };
 double file_seconds(const Str& path);  // -1 if unreadable
