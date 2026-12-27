@@ -62,6 +62,10 @@ struct Layout {  // what the headers say
     bool plain = false;                // AAC whose frames we can find ourselves
     bool other = false;                // sound, but only for Media Foundation's reader: ALAC, or a file in fragments
     bool alac = false, fragments = false;
+    unsigned id = 0;                   // of the sound track
+    unsigned usual = 0, step = 0;      // length of a sample in fragments: the track's usual one, and in this piece
+    bool ours = false;                 // this piece is of the sound track
+    double added = 0;                  // of the sound in all fragments, in time scale units
     std::vector<unsigned char> config; // AudioSpecificConfig
     long long sizes_at = 0, chunks_at = 0, groups_at = 0;  // tables of an MP4 file
     bool wide = false;                 // 64-bit places
@@ -85,7 +89,7 @@ void boxes(FILE* f, long long from, long long to, Layout& all, Layout& track, un
         unsigned char d[512] = {};
         auto load = [&] { return int(fread(d, 1, size_t(std::min<long long>(sizeof d, size - body)), f)); };
         long long inside = from + body, end = from + size;
-        if (is("moov") || is("mdia") || is("minf") || is("stbl") || is("edts") || is("udta") || is("ilst")) {
+        if (is("moov") || is("mdia") || is("minf") || is("stbl") || is("edts") || is("udta") || is("ilst") || is("mvex") || is("traf")) {
             boxes(f, inside, end, all, track, movie_scale, depth + 1);
         } else if (is("trak")) {
             Layout one;
@@ -99,6 +103,29 @@ void boxes(FILE* f, long long from, long long to, Layout& all, Layout& track, un
             }
         } else if (is("moof")) {
             all.fragments = true;
+            bool damaged = all.damaged;  // what is in here only gives the length, so a bad box here does not spoil the file
+            boxes(f, inside, end, all, track, movie_scale, depth + 1);
+            all.damaged = damaged;
+        } else if (is("tkhd")) {
+            if (load() >= 24) track.id = big(d + (d[0] ? 20 : 12));
+        } else if (is("trex")) {
+            if (load() >= 16 && big(d + 4) == all.id) all.usual = big(d + 12);
+        } else if (is("tfhd")) {
+            int got = load(), at = 8 + (d[3] & 1 ? 8 : 0) + (d[3] & 2 ? 4 : 0);  // where this piece's own sample length is
+            all.ours = got >= 8 && big(d + 4) == all.id;
+            all.step = d[3] & 8 && at + 4 <= got ? big(d + at) : all.usual;
+        } else if (is("trun")) {
+            if (all.ours && size - body >= 8 && fread(d, 1, 8, f) == 8) {
+                unsigned flags = big(d) & 0xffffff, count = big(d + 4);
+                long long first = 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0);
+                int each = (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0) + (flags & 0x800 ? 4 : 0);
+                if (!(flags & 0x100)) {
+                    all.added += double(std::min(count, 1u << 20)) * all.step;  // the count is not trusted
+                } else if (!_fseeki64(f, inside + first, SEEK_SET)) {
+                    long long fit = std::max(0ll, (size - body - first) / each);
+                    for (long long i = 0; i < std::min<long long>(count, fit) && fread(d, 1, size_t(each), f) == size_t(each); i++) all.added += big(d);
+                }
+            }
         } else if (is("meta")) {
             boxes(f, inside + 4, end, all, track, movie_scale, depth + 1);
         } else if (is("mvhd")) {
@@ -220,6 +247,7 @@ Layout layout(const Str& path, bool index = false) {
         Layout none;
         boxes(f, 0, size, all, none, movie_scale, 0);
         all.mp4 = true;
+        if (all.added > 0 && all.scale) all.seconds = std::min(1e6, std::max(all.seconds, std::max(0., all.added - double(all.skip)) / all.scale));
         bool found = index && all.sound && find_frames(f, size, all);
         all.plain = found && !all.config.empty();
         all.other = (found && all.alac) || all.fragments;
@@ -462,6 +490,7 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
 
 struct Other final : Base {  // Media Foundation's own reader
     bool started = false;
+    bool ended = false;  // jumped past the end: the reader stays where it was, and must not be asked
     IMFSourceReader* reader = nullptr;
 
     using Base::Base;
@@ -496,7 +525,7 @@ struct Other final : Base {  // Media Foundation's own reader
     }
     bool next(long long* at = nullptr) override {
         drop();
-        for (;;) {
+        while (!ended) {
             DWORD flags = 0;
             LONGLONG time = 0;
             Com<IMFSample> sample;
@@ -510,6 +539,7 @@ struct Other final : Base {  // Media Foundation's own reader
             }
             if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) return false;
         }
+        return false;
     }
     bool seek(long long to) override {
         to += skip;
@@ -519,10 +549,12 @@ struct Other final : Base {  // Media Foundation's own reader
             PROPVARIANT time{};
             time.vt = VT_I8, time.hVal.QuadPart = LONGLONG(double(std::max(0ll, to - early)) * 1e7 / rate);
             drop();
-            if (FAILED(reader->SetCurrentPosition(GUID_NULL, time))) return true;  // past the end
             place = to;
+            ended = FAILED(reader->SetCurrentPosition(GUID_NULL, time));  // past the end
             if (!next(&at)) return true;
             if (!plan.mp4) at = (at + 255) / 256 * 256;  // its times are cut to whole ms; its blocks are 256 frames or a multiple
+            // The index at the end of a file in fragments, as Windows writes it, can be a frame early
+            else if (plan.fragments && (at + 2) / 256 * 256 >= at) at = (at + 2) / 256 * 256;
             if (at <= to || to <= early) break;
         }
         while (at + left <= to) {
