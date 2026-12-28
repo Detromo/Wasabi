@@ -18,8 +18,8 @@ if ($Out) {   # before anything is compiled or written
 $Jobs = Get-Jobs $Jobs
 $gcc = Get-Command x86_64-w64-mingw32-clang++ -ErrorAction SilentlyContinue
 if ($gcc) { $bin = Split-Path $gcc.Source } else {
-    $found = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter clang++.exe | Select-Object -First 1
-    if (-not $found) { throw 'LLVM-MinGW was not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT --scope user' }
+    $found = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter clang++.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $found) { throw 'LLVM-MinGW was not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT --scope user, then open a new PowerShell window and run this again' }
     $bin = $found.DirectoryName
 }
 $src, $objDir, $exe = "$PSScriptRoot\src", "$PSScriptRoot\build", "$PSScriptRoot\Wasabi.exe"
