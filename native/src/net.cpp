@@ -17,7 +17,7 @@ namespace {
 constexpr size_t LONGEST = 2000;       // characters of an address
 constexpr int HEADERS = 32 * 1024;     // bytes of headers
 constexpr int REDIRECTS = 5;
-constexpr const wchar_t* AGENT = L"Wasabi";
+constexpr const wchar_t* AGENT = L"Wasabi/2.0.0";  // the version of app.rc; net_test compares them
 
 // ---------------------------------------------------------------- loaded at first use
 
@@ -629,7 +629,7 @@ struct Download::Impl {
         if (refused(int(status), url, why)) return FAILED;
         reply.type = type_of(header(WINHTTP_QUERY_CONTENT_TYPE, nullptr));
         if (header(WINHTTP_QUERY_TRANSFER_ENCODING, nullptr).empty())
-            length = number(header(WINHTTP_QUERY_CONTENT_LENGTH, nullptr), 1ll << 50);
+            reply.length = length = number(header(WINHTTP_QUERY_CONTENT_LENGTH, nullptr), 1ll << 50);
         reply.name = name_of(header(WINHTTP_QUERY_CUSTOM, L"icy-name"));
         long long kbps = number(header(WINHTTP_QUERY_CUSTOM, L"icy-br"), 10000);
         reply.kbps = kbps > 0 ? int(kbps) : 0;
@@ -748,7 +748,9 @@ struct Download::Impl {
         for (wchar_t c : url.path.empty() ? Str(L"/") : url.path) request += char(c);  // encoded: ASCII, no line ends
         request += " HTTP/1.0\r\nHost: ";
         for (wchar_t c : url.authority()) request += char(c);
-        request += "\r\nUser-Agent: Wasabi\r\nIcy-MetaData: 1\r\nConnection: close\r\n\r\n";
+        request += "\r\nUser-Agent: ";
+        for (const wchar_t* c = AGENT; *c; c++) request += char(*c);
+        request += "\r\nIcy-MetaData: 1\r\nConnection: close\r\n\r\n";
         for (size_t sent = 0; sent < request.size();) {
             int n = web.send(sock, request.data() + sent, int(request.size() - sent), 0);
             if (n > 0) sent += n;
@@ -832,7 +834,7 @@ Download::Download() : me(new Impl(this)) {}
 Download::~Download() { delete me; }
 void Download::cancel() { SetEvent(me->stop); }
 
-bool Download::open(const Str& address, Home home, bool radio, Reply& reply, Str& why) {
+bool Download::open(const Str& address, Home home, bool radio, Reply& reply, Str& why, bool follow) {
     reply = {};
     why.clear();
     me->close();
@@ -868,6 +870,10 @@ bool Download::open(const Str& address, Home home, bool radio, Reply& reply, Str
             }
             downgraded = true;
         }
+        if (!follow) {
+            why = url.shown() + L" sent Wasabi on to another address, which was not followed";
+            break;
+        }
         if (hop == REDIRECTS) why = url.shown() + L" redirects too many times";
         url = next;
     }
@@ -890,11 +896,11 @@ void net_gate(const wchar_t* address) {
     if (!loaded() || web.InetPtonW(AF_INET, address, ip) != 1 || memcmp(ip, "\x7f\0\0\1", 4)) shut();
 }
 
-bool fetch(Download& download, const Str& address, Home home, size_t most, std::string& to, Str& why) {
+bool fetch(Download& download, const Str& address, Home home, size_t most, std::string& to, Str& why, bool follow) {
     to.clear();
     ULONGLONG until = GetTickCount64() + net_rules.whole;
     Reply reply;
-    if (!download.open(address, home, false, reply, why)) return false;
+    if (!download.open(address, home, false, reply, why, follow)) return false;
     Url url;
     Str unused;
     parse(address, url, unused);

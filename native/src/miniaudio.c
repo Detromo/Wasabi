@@ -59,6 +59,25 @@ static void* zeroed(size_t n) { return n < ((size_t)1 << 28) ? calloc(1, n) : NU
 #define fread _fread_nolock
 #define fseek _fseek_nolock
 #define ftell _ftell_nolock
-#define STB_VORBIS_NO_PUSHDATA_API
 #define STB_VORBIS_NO_INTEGER_CONVERSION
-#include "stb_vorbis.c"
+#include "stb_vorbis.c"  // v1.22 with one change of ours, marked "Wasabi" in it (an over-read in codebook decoding)
+
+// For the radio (stream.h): fed one page at a time, all in the caller's memory, so there is nothing to close
+void* vorbis_open(const unsigned char* data, int size, char* arena, int arena_size, int* rate, int* channels) {
+    stb_vorbis_alloc memory = {arena, arena_size};
+    int used = 0, error = 0;
+    stb_vorbis* v = stb_vorbis_open_pushdata(data, size, &used, &error, &memory);
+    // stb_vorbis does not check every allocation it makes while decoding, so plenty must be left over
+    if (!v || v->setup_offset + 256 * 1024 > v->temp_offset) return NULL;
+    *rate = (int)v->sample_rate, *channels = v->channels;
+    return v;
+}
+int vorbis_frame(void* v, const unsigned char* data, int size, float*** out, int* samples) {
+    int channels = 0;
+    *samples = 0;
+    stb_vorbis* f = v;
+    const int used = stb_vorbis_decode_frame_pushdata(f, data, size, &channels, out, samples);
+    // After a packet it cannot decode, it would search for a page with a right checksum, which the radio's pages lack
+    if (f->page_crc_tests >= 0) f->page_crc_tests = -1, f->next_seg = -1, f->previous_length = 0;
+    return used;
+}

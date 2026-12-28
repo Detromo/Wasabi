@@ -10,7 +10,8 @@ enum class Home { Refuse, Allow };                              // addresses ins
 // type: Content-Type in lower case, without parameters. name: cleaned, at most 200 characters.
 // home: the address asked for was refused for being in the home network (never set for where it redirects to)
 // downgraded: an https station redirected to plain http
-struct Reply { int status = 0; Str type, name; int meta_every = 0, kbps = 0; bool home = false, downgraded = false; };
+struct Reply { int status = 0; Str type, name; int meta_every = 0, kbps = 0; bool home = false, downgraded = false;
+    long long length = -1; };  // bytes of the whole answer, if it said so; -1: not said
 
 class Download {  // one request
 public:
@@ -20,14 +21,14 @@ public:
     Download(const Download&) = delete;
     Download& operator=(const Download&) = delete;
     // Blocks the calling thread. True: status 2xx, and read() gives the content
-    bool open(const Str& address, Home, bool radio, Reply&, Str& why);
+    bool open(const Str& address, Home, bool radio, Reply&, Str& why, bool follow = true);
     int read(void* to, int size);  // what has arrived, at most size; 0: end; -1: failed, stalled or cancelled
     // From any thread, any number of times. open and read, running or later, return at once and close the connection
     void cancel();
 private:
     Impl* me;
 };
-bool fetch(Download&, const Str& address, Home, size_t most, std::string& to, Str& why);  // a small whole answer
+bool fetch(Download&, const Str& address, Home, size_t most, std::string& to, Str& why, bool follow = true);  // a small whole answer
 
 // Whether these 4 (IPv4) or 16 (IPv6) bytes are an address in the home network, or one that is no station
 bool home_ip(const unsigned char* ip, int size);

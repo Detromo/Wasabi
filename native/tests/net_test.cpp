@@ -155,7 +155,7 @@ static void answers() {
     CHECK(got.ok && got.body == "hello there" && got.last == 0 && got.reply.status == 200 && got.reply.type == L"text/html", "a plain answer");
     std::string sent = server.request(0);
     CHECK(has(sent, "GET /hello?q=a%20b HTTP/1.1\r\n"), "the path and query sent as they were");
-    CHECK(has(sent, "\r\nUser-Agent: Wasabi\r\n"), "the user agent to be exactly Wasabi");
+    CHECK(has(sent, "\r\nUser-Agent: Wasabi/2.0.0\r\n"), "the user agent to be Wasabi and its version");
     CHECK(!has(sent, "Cookie") && !has(sent, "Referer") && !has(sent, "Authorization") && !has(sent, "Icy-MetaData"), "nothing else sent");
 
     got = get(server.url(L"/station"), Home::Allow, true);
@@ -174,6 +174,10 @@ static void answers() {
     CHECK(!got.ok || got.last == -1, "less than the length said to be a failure");
     got = get(server.url(L"/long"));
     CHECK(got.ok && got.body == "four" && got.last == 0, "no more than the length said");
+    CHECK(got.reply.length == 4, "the length of an answer that says it");
+    CHECK(get(server.url(L"/hello")).reply.length == 11, "and of another");
+    CHECK(get(server.url(L"/station"), Home::Allow, true).reply.length == -1, "-1 where no length is said");
+    CHECK(get(server.url(L"/chunks")).reply.length == -1, "-1 for chunks");
 
     struct Case { const wchar_t* path; int status; const wchar_t* says; };
     for (const Case& c : {Case{L"/status401", 401, L"This station asks for a password"}, {L"/status404", 404, L"error 404"},
@@ -273,6 +277,30 @@ static void trouble() {
 
 static std::string moved(const std::string& to, const char* status = "302 Found") {
     return net::answer(status, "", "Location: " + to + "\r\nSet-Cookie: seen=1\r\n");
+}
+
+// With follow false a redirect goes nowhere
+static void not_followed() {
+    net::Server other([](net::Conn& c) { c.send(net::answer("200 OK", "elsewhere")); });
+    const std::string there = "http://127.0.0.1:" + std::to_string(other.port) + "/";
+    net::Server first([&](net::Conn& c) { c.send(moved(there, c.request.find("GET /307 ") != std::string::npos ? "307 Temporary" : "302 Found")); });
+    net_rules.outside = other.port;  // where it leads counts as the internet, so only `follow` holds it back
+    for (const wchar_t* path : {L"/302", L"/307"}) {
+        Download download;
+        Reply reply;
+        Str why;
+        std::string body;
+        CHECK(!download.open(first.url(path), Home::Allow, false, reply, why, false) && reply.status / 100 == 3, "a redirect refused");
+        CHECK(has(why, L"another address"), "with a plain reason");
+        Download another;
+        CHECK(!fetch(another, first.url(path), Home::Allow, 100, body, why, false), "and by fetch");
+    }
+    CHECK(other.count() == 0 && first.count() == 4, "no second connection");
+    Download download;
+    std::string body;
+    Str why;
+    CHECK(fetch(download, first.url(L"/302"), Home::Allow, 100, body, why) && body == "elsewhere" && other.count() == 1, "followed by default");
+    net_rules.outside = 0;
 }
 
 static void redirects() {
@@ -512,7 +540,7 @@ static void old_servers() {
     bool opened = download.open(server.url(L"/icy"), Home::Allow, true, reply, why);
     CHECK(opened && reply.status == 200 && reply.type == L"audio/mpeg" && reply.kbps == 96 && reply.meta_every == 8192, "an ICY answer");
     CHECK(reply.name == L"Old \x00e9 FM", "its name without control characters");
-    CHECK(server.count() == 2 && has(server.request(1), "GET /icy HTTP/1.0\r\n") && has(server.request(1), "\r\nUser-Agent: Wasabi\r\n") &&
+    CHECK(server.count() == 2 && has(server.request(1), "GET /icy HTTP/1.0\r\n") && has(server.request(1), "\r\nUser-Agent: Wasabi/2.0.0\r\n") &&
               has(server.request(1), "\r\nIcy-MetaData: 1\r\n") && !has(server.request(1), "Cookie"),
           "tried once more, the old way");
     std::string body;
@@ -687,11 +715,15 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && !wcscmp(argv[1], L"--no-winsock")) return no_winsock();
     std::wstring dir = check::start(argc, argv);
     if (!gate()) return check::finish("net_test");  // without it, nothing else is tried
+    const Str samples = argc > 2 ? argv[2] : L"";
+    CHECK(check::get(samples + L"\\..\\..\\src\\app.rc").find("\"FileVersion\", \"2.0.0\"") != std::string::npos,
+          "the user agent's version to be the program's (net.cpp: AGENT)");
     addresses();
     answers();
     ranges();
     trouble();
     redirects();
+    not_followed();
     proxy();
     old_servers();
     pinning();

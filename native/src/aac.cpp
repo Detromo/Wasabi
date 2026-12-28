@@ -1,7 +1,7 @@
 // AAC and M4A through Windows' Media Foundation, loaded only when such a file is opened.
 // Plain AAC goes straight to Windows' decoder, on our own thread. Media Foundation's file reader costs about ten times as
 // much while playing, because it passes every frame through several threads; it is used only for the unusual files.
-#include "audio_private.h"
+#include "stream.h"
 #include <windows.h>
 #include <initguid.h>
 #include <mfapi.h>
@@ -399,39 +399,30 @@ struct Base : Raw {  // what both ways share
     long long length() override { return total; }
 };
 
-struct Plain final : Base {  // frames found by ourselves, decoded one by one
-    FILE* file = nullptr;
+// Windows' decoder for raw AAC frames: what files and the radio share.
+struct Transform {
     Com<IMFTransform> decoder;
-    size_t frame = 0;     // next one to decode
-    int block = 1024;     // output frames of each
     DWORD room = 0;
-    bool drained = false;
-    bool fixed = false;   // rate and channels are known and must stay
+    int rate = 0, channels = 0;  // of what comes out
+    unsigned largest = 0;        // bytes of a frame: a larger one is impossible, and the decoder would hang on it
+    bool fixed = false;          // rate and channels are known and must stay
 
-    using Base::Base;
-    ~Plain() override {
-        drop();
-        if (file) fclose(file);
-    }
-    bool open() {
+    bool create(const std::vector<unsigned char>& config, unsigned hz, int in_channels) {
         Com<IMFMediaType> in;
-        file = open_file(path);
-        if (!file || FAILED(CoCreateInstance(AAC_DECODER, nullptr, CLSCTX_INPROC_SERVER, IID_IMFTransform, reinterpret_cast<void**>(&decoder))) ||
+        if (FAILED(CoCreateInstance(AAC_DECODER, nullptr, CLSCTX_INPROC_SERVER, IID_IMFTransform, reinterpret_cast<void**>(&decoder))) ||
             FAILED(media.media_type(&in))) return false;
+        largest = 768u * unsigned(std::max(2, in_channels)) + 64;
         std::vector<unsigned char> user(12);  // the rest of HEAACWAVEINFO: raw frames, profile unknown
         user[2] = 0xfe;
-        user.insert(user.end(), plan.config.begin(), plan.config.end());
+        user.insert(user.end(), config.begin(), config.end());
         in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         in->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-        in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, plan.rate);
-        in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, UINT32(plan.channels));
+        in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, hz);
+        in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, UINT32(in_channels));
         in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
         in->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
         in->SetBlob(MF_MT_USER_DATA, user.data(), UINT32(user.size()));
-        if (FAILED(decoder->SetInputType(0, in.p, 0)) || !output() || !next()) return false;
-        block = left, fixed = true;
-        broken |= plan.unread;
-        return measured() && seek(0);
+        return SUCCEEDED(decoder->SetInputType(0, in.p, 0)) && output();
     }
     bool output() {  // choose float sound; again when the decoder finds out more about the file
         for (DWORD i = 0;; i++) {
@@ -448,48 +439,87 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
             return true;
         }
     }
-    bool feed() {
-        if (frame >= plan.places.size()) return false;
+    // One frame of at most `largest` bytes; fill(to) copies it there and says whether it could
+    template <class F> bool input(DWORD size, F fill) {
         Com<IMFSample> sample;
         Com<IMFMediaBuffer> memory;
         BYTE* to;
-        DWORD size = plan.sizes[frame];
-        if (size > 768u * unsigned(std::max(2, channels)) + 64) return frame++, false;  // impossible, and the decoder would hang
         if (FAILED(media.sample(&sample)) || FAILED(media.memory(std::max<DWORD>(1, size), &memory)) || FAILED(memory->Lock(&to, nullptr, nullptr))) return false;
-        bool ok = !_fseeki64(file, plan.places[frame], SEEK_SET) && fread(to, 1, size, file) == size;
-        if (!ok && ferror(file)) broken = true;  // skipped like a damaged frame, but not to pass for whole
+        bool ok = fill(to);
         memory->Unlock();
         memory->SetCurrentLength(size);
         sample->AddBuffer(memory.p);
-        frame++;
         return ok && SUCCEEDED(decoder->ProcessInput(0, sample.p, 0));
+    }
+    enum Got { SOUND, CHANGED, HUNGRY, BROKEN };
+    Got pull(IMFMediaBuffer*& memory) {  // SOUND: memory is the caller's to release
+        Com<IMFSample> sample;
+        memory = nullptr;
+        if (FAILED(media.sample(&sample)) || FAILED(media.memory(room, &memory))) return BROKEN;
+        sample->AddBuffer(memory);
+        MFT_OUTPUT_DATA_BUFFER out{0, sample.p, 0, nullptr};
+        DWORD status = 0;
+        HRESULT r = decoder->ProcessOutput(0, 1, &out, &status);
+        if (out.pEvents) out.pEvents->Release();
+        if (SUCCEEDED(r)) return SOUND;
+        memory->Release(), memory = nullptr;
+        if (r != MF_E_TRANSFORM_STREAM_CHANGE) return HUNGRY;
+        return output() ? CHANGED : BROKEN;
+    }
+};
+
+struct Plain final : Base {  // frames found by ourselves, decoded one by one
+    FILE* file = nullptr;
+    Transform t;
+    size_t frame = 0;     // next one to decode
+    int block = 1024;     // output frames of each
+    bool drained = false;
+
+    using Base::Base;
+    ~Plain() override {
+        drop();
+        if (file) fclose(file);
+    }
+    bool open() {
+        file = open_file(path);
+        if (!file || !t.create(plan.config, plan.rate, plan.channels)) return false;
+        rate = t.rate, channels = t.channels;
+        if (!next()) return false;
+        block = left, t.fixed = true;
+        broken |= plan.unread;
+        return measured() && seek(0);
+    }
+    bool feed() {
+        if (frame >= plan.places.size()) return false;
+        DWORD size = plan.sizes[frame];
+        if (size > t.largest) return frame++, false;
+        const unsigned place_in_file = plan.places[frame++];
+        return t.input(size, [&](BYTE* to) {
+            bool ok = !_fseeki64(file, place_in_file, SEEK_SET) && fread(to, 1, size, file) == size;
+            if (!ok && ferror(file)) broken = true;  // skipped like a damaged frame, but not to pass for whole
+            return ok;
+        });
     }
     bool next(long long* = nullptr) override {
         drop();
         for (int tries = 0; tries < 50;) {
-            Com<IMFSample> sample;
             IMFMediaBuffer* memory = nullptr;
-            if (FAILED(media.sample(&sample)) || FAILED(media.memory(room, &memory))) return false;
-            sample->AddBuffer(memory);
-            MFT_OUTPUT_DATA_BUFFER out{0, sample.p, 0, nullptr};
-            DWORD status = 0;
-            HRESULT r = decoder->ProcessOutput(0, 1, &out, &status);
-            if (out.pEvents) out.pEvents->Release();
-            if (SUCCEEDED(r)) {
+            const Transform::Got got = t.pull(memory);
+            if (got == Transform::SOUND) {
                 if (take(memory) && left) return true;
                 drop();
                 tries++;
                 continue;
             }
-            memory->Release();
-            if (r == MF_E_TRANSFORM_STREAM_CHANGE) {
-                if (!output()) return false;
+            if (got == Transform::BROKEN) return false;
+            if (got == Transform::CHANGED) {
+                rate = t.rate, channels = t.channels;
                 tries++;
             } else {
                 if (frame >= plan.places.size()) {
                     if (drained) return false;
                     drained = true;  // it still holds the last frame
-                    decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+                    t.decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
                 } else if (!feed()) tries++;  // a damaged frame: go on with the following one
             }
         }
@@ -500,7 +530,7 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
         to += skip;
         if (to >= place && to - place < left) return trim(to - place), place = to, true;
         drop();
-        decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        t.decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         drained = false;
         frame = size_t(std::max(0ll, to / block - 4));
         place = to;
@@ -690,6 +720,51 @@ template <class T> std::unique_ptr<Raw> try_open(const Str& path, Layout&& plan)
 }
 
 }  // namespace
+
+struct AacFrames::Impl {
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    DWORD thread = GetCurrentThreadId();
+    Transform t;
+    ~Impl() {
+        if (t.decoder.p) t.decoder.p->Release(), t.decoder.p = nullptr;  // before there is no more COM
+        if (com && thread == GetCurrentThreadId()) CoUninitialize();
+    }
+};
+
+AacFrames::AacFrames(Impl* impl) : me(impl) {}
+AacFrames::~AacFrames() { delete me; }
+
+std::unique_ptr<AacFrames> AacFrames::create(const std::vector<unsigned char>& config, unsigned rate, int channels) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, load_media, nullptr, nullptr);
+    if (!media.ready) return nullptr;
+    auto impl = std::make_unique<Impl>();
+    if (!impl->t.create(config, rate, channels)) return nullptr;
+    return std::unique_ptr<AacFrames>(new AacFrames(impl.release()));
+}
+
+bool AacFrames::decode(const unsigned char* frame, unsigned size, std::vector<float>& out, int& rate, int& channels) {
+    out.clear();
+    Transform& t = me->t;
+    if (!size || size > t.largest ||
+        !t.input(size, [&](BYTE* to) { return memcpy(to, frame, size), true; })) return false;
+    for (int tries = 0; tries < 8 && out.size() < 1 << 16; tries++) {
+        IMFMediaBuffer* memory = nullptr;
+        const Transform::Got got = t.pull(memory);
+        if (got == Transform::CHANGED && out.empty()) continue;
+        if (got != Transform::SOUND) break;
+        BYTE* bytes;
+        DWORD length;
+        if (SUCCEEDED(memory->Lock(&bytes, nullptr, &length))) {
+            const float* sound = reinterpret_cast<const float*>(bytes);
+            out.insert(out.end(), sound, sound + length / 4);
+            memory->Unlock();
+        }
+        memory->Release();
+    }
+    rate = t.rate, channels = t.channels;
+    return !out.empty();
+}
 
 std::unique_ptr<Raw> open_aac(const Str& path) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;

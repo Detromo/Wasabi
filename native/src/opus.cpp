@@ -1,8 +1,6 @@
 // Ogg Opus (RFC 7845) through libopus, with our own Ogg reader. Always 48 kHz. Files are untrusted: every size is checked,
 // every loop goes forward in the file, and what a damaged file makes us read twice has a limit.
-#include "audio_private.h"
-#include <opus_multistream.h>
-#include <string.h>
+#include "stream.h"  // Ogg's page header and checksum, and the Opus header, which the radio shares
 #include <algorithm>
 
 #ifndef FALSE_PAGE  // tests define it, to count the bytes checksummed for nothing
@@ -11,8 +9,9 @@
 
 namespace {
 
-using Byte = unsigned char;
+using ogg::Byte, ogg::CRC, ogg::Head, ogg::is_head, ogg::parse, ogg::word;
 using Id = unsigned;  // a stream's serial number
+using Page = ogg::Page;
 
 constexpr int HZ = 48000, LONGEST = 5760;          // samples in the longest packet, 120 ms
 // Decoded and dropped before a jump's target. RFC 7845 asks 80 ms, after which music still differs audibly in places; after
@@ -25,38 +24,7 @@ constexpr long long FAR_ON = 1ll << 52;            // positions beyond this are 
 constexpr long long MOST_WASTE = 8 << 20;          // checksummed for nothing before false pages are given up on
 constexpr long long SMALL = 8 << 20;               // bytes of a file whose every page header is looked at when opened
 
-struct Crc {
-    unsigned t[256];
-    constexpr Crc() : t() {
-        for (unsigned i = 0; i < 256; i++) {
-            unsigned r = i << 24;
-            for (int k = 0; k < 8; k++) r = r << 1 ^ (r & 0x80000000u ? 0x04c11db7u : 0);
-            t[i] = r;
-        }
-    }
-    unsigned add(unsigned crc, const Byte* data, int n) const {
-        for (int i = 0; i < n; i++) crc = crc << 8 ^ t[(crc >> 24 ^ data[i]) & 255];
-        return crc;
-    }
-};
-constexpr Crc CRC;
-
-unsigned word(const Byte* b) { return unsigned(b[0]) | unsigned(b[1]) << 8 | unsigned(b[2]) << 16 | unsigned(b[3]) << 24; }
-
 // ---------------------------------------------------------------- pages
-
-struct Page {
-    long long at = 0, end = 0, granule = -1;  // granule -1: none, or a lie
-    int flags = 0, count = 0, size = 0;       // count: of lacing values; size: of the body
-    Id serial = 0, sequence = 0;
-    Byte head[27 + 255], body[255 * 255];
-    const Byte* lacing() const { return head + 27; }
-    bool continued() const { return flags & 1; }
-    bool first() const { return flags & 2; }
-    bool last() const { return flags & 4; }
-    // The end of the stream, which may be marked on a page of its own. One with sound and no believable position is not it.
-    bool closes() const { return last() && (granule >= 0 || !size); }
-};
 
 struct Pages {
     FILE* file;
@@ -93,10 +61,7 @@ struct Pages {
     // The whole page, if its checksum is right.
     bool load(long long at) {
         if (!header(at) || !get(at + 27 + page.count, page.body, page.size)) return false;
-        const Byte none[4] = {};
-        unsigned crc = CRC.add(0, page.head, 22);
-        crc = CRC.add(CRC.add(crc, none, 4), page.head + 26, 1 + page.count);
-        if (CRC.add(crc, page.body, page.size) == word(page.head + 22)) return true;
+        if (page.checksum_right()) return true;
         waste += std::max(page.end - at, 4096ll);  // even a tiny one costs a read
         FALSE_PAGE(page.end - at);
         return false;
@@ -123,41 +88,6 @@ struct Pages {
         return n && get(at, start, n) && !memcmp(start, "OggS", size_t(n)) && !load(at);
     }
 };
-
-// ---------------------------------------------------------------- the stream's own header
-
-struct Head {
-    int channels = 0, preskip = 0, gain = 0, streams = 1, coupled = 0;
-    Byte map[8]{};
-};
-
-bool is_head(const Page& p) { return p.size >= 8 && !memcmp(p.body, "OpusHead", 8); }
-
-// Only channel families 0 and 1: up to 8 speakers.
-bool parse(const Page& page, Head& head) {
-    int n = 0;
-    for (int i = 0; i < page.count; i++) {
-        n += page.lacing()[i];
-        if (page.lacing()[i] < 255) break;
-    }
-    const Byte* p = page.body;
-    if (!is_head(page) || n < 19 || p[8] > 15) return false;
-    const int family = p[18];
-    head.channels = p[9], head.preskip = p[10] | p[11] << 8, head.gain = short(p[16] | p[17] << 8);
-    if (family == 0) {
-        head.streams = 1, head.coupled = head.channels - 1;
-        head.map[0] = 0, head.map[1] = 1;
-        return head.channels == 1 || head.channels == 2;
-    }
-    if (family != 1 || head.channels < 1 || head.channels > 8 || n < 21 + head.channels) return false;
-    head.streams = p[19], head.coupled = p[20];
-    if (head.streams < 1 || head.streams > 8 || head.coupled > head.streams) return false;
-    for (int i = 0; i < head.channels; i++) {
-        head.map[i] = p[21 + i];
-        if (head.map[i] != 255 && head.map[i] >= head.streams + head.coupled) return false;
-    }
-    return true;
-}
 
 // The first pages of a file, and of each link of a chain, name its streams. The Opus one among them is loaded.
 bool find_opus(Pages& pages, long long at) {
@@ -489,17 +419,10 @@ private:
         if (decoder) opus_multistream_decoder_destroy(decoder), decoder = nullptr;
         if (i >= index.links.size()) return false;
         const Link& link = index.links[i];
-        const Head& h = link.head;
-        // Vorbis order to left, right, centre, bass, then pairs: what Reader::fetch expects. A lone rear centre last.
-        static const Byte ORDER[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4},
-                                         {0, 2, 1, 6, 3, 4, 5}, {0, 2, 1, 7, 5, 6, 3, 4}};
-        Byte map[8];
-        for (int k = 0; k < h.channels; k++) map[k] = h.map[ORDER[h.channels - 1][k]];
-        int error = OPUS_OK;
-        decoder = opus_multistream_decoder_create(HZ, h.channels, h.streams, h.coupled, map, &error);
-        if (!decoder || opus_multistream_decoder_ctl(decoder, OPUS_SET_GAIN(h.gain)) != OPUS_OK) return broken = true, false;
+        decoder = make_opus(link.head);
+        if (!decoder) return broken = true, false;
         position = link.start;
-        target = link.start + h.preskip;
+        target = link.start + link.head.preskip;
         cursor.start(link, link.data);
         return true;
     }
@@ -578,6 +501,21 @@ private:
 };
 
 }  // namespace
+
+OpusMSDecoder* make_opus(const ogg::Head& h) {
+    // Vorbis order to left, right, centre, bass, then pairs: what Reader::fetch expects. A lone rear centre last.
+    static const Byte ORDER[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4},
+                                     {0, 2, 1, 6, 3, 4, 5}, {0, 2, 1, 7, 5, 6, 3, 4}};
+    Byte map[8];
+    for (int k = 0; k < h.channels; k++) map[k] = h.map[ORDER[h.channels - 1][k]];
+    int error = OPUS_OK;
+    OpusMSDecoder* decoder = opus_multistream_decoder_create(HZ, h.channels, h.streams, h.coupled, map, &error);
+    if (decoder && opus_multistream_decoder_ctl(decoder, OPUS_SET_GAIN(h.gain)) != OPUS_OK) {
+        opus_multistream_decoder_destroy(decoder);
+        return nullptr;
+    }
+    return decoder;
+}
 
 bool is_opus(FILE* f) {
     auto pages = std::make_unique<Pages>(f);
