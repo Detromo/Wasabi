@@ -1,5 +1,5 @@
-// Skins: layouts, colours and all artwork, drawn with GDI+ into cached pictures. Positions are 96-dpi pixels as in
-// the Python version; `scale` turns them into screen pixels. A skin is settings only; nothing here tests a skin's name.
+// Skins: layouts, colours and all artwork, drawn with GDI+ into cached pictures. Positions are 96-dpi pixels;
+// `scale` turns them into screen pixels. A skin is settings only; nothing here tests a skin's name.
 #pragma once
 #include <windows.h>
 #include <memory>

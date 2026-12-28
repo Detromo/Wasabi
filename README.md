@@ -1,6 +1,6 @@
 # Wasabi
 
-Voice recorder and small music player in one retro window, with five skins. Records to WAV files named by date and time; plays WAV, MP3, FLAC and OGG.
+Voice recorder and small music player in one retro window, with five skins. Records to WAV files named by date and time; plays WAV, MP3, FLAC, OGG, M4A/AAC, WMA and AIFF. It is one small Windows program, with its source in [native/](native).
 
 - **REC** starts recording and saves when pressed again. Pause works too; the clock leaves pauses out.
 - While recording, the taskbar says PAUSED when paused and MUTED when the microphone is muted in Windows; the window says to click **MUTE**. If a recording fails, the window comes to the front without taking your typing and says why until you click it or press a key in it.
@@ -33,7 +33,7 @@ It changes only what you hear: recordings and saved clips stay as they are. Rais
 |---|---|
 | Space | Play / pause; also pauses a recording |
 | R | Record / stop and save |
-| Media keys | Play/pause, stop, previous, next, while this window is active; ignored while recording |
+| Media keys | Play/pause, stop, previous, next; ignored while recording |
 | Left / Right | Back / forward 5 seconds |
 | Shift+Left / Right | Move 0.1 second, or less when zoomed in |
 | Home | Back to the start |
@@ -72,11 +72,9 @@ While playing, the marked section repeats, and moving a bar plays from it: the l
 
 Press N to mark a moment while recording or playing. Bookmarks show as blue ticks on the seek bar and the waveform; `,` and `.` jump between them. They follow a file when you rename it here, and carry over into clips. They are lost if you rename or move the file elsewhere, or delete it.
 
-## Native version
+## Lists, files and Windows
 
-[native/](native) is Wasabi itself: the same recorder as one small Windows program that needs no Python. The older Python version is still here and is called Recorder. Wasabi uses the same settings, bookmarks and recordings, so you can switch either way; run only one at a time. It adds:
-
-- M4A/AAC, WMA and AIFF files, M3U playlists and a queue
+- M3U playlists and a queue
 - Lists of your own: add files with L or **LIST**, drop them on the list, or drag tracks into another order. The list and the queue are kept when you close the program; a playlist file you opened changes only when you save it
 - Several tracks at once: Ctrl+click, Shift+click or Ctrl+A, then queue them, take them off the list, delete them or drag them
 - Undo for changes to the list, including opening another one. Deleted files come back from the Recycle Bin instead
@@ -95,7 +93,7 @@ Press N to mark a moment while recording or playing. Bookmarks show as blue tick
 - Sorting by name, date, title, album and track, or folder, either way round, and taking missing files off the list, under **LIST**
 - Your own equalizer sounds: set the levels, click the preset button and choose "Save these levels as"
 
-| Key (native version) | Action |
+| Key | Action |
 |---|---|
 | J, F3 or Ctrl+F | Find, from anywhere, in names, titles, artists and albums; several words narrow it down. Enter plays, Shift+Enter adds to the queue |
 | Ctrl+J | Go to a time, such as 1:23 or 1:02:03 |
@@ -106,29 +104,21 @@ Press N to mark a moment while recording or playing. Bookmarks show as blue tick
 | Ctrl+Delete | Take the selected tracks off the list; the files stay |
 | Ctrl+Z | Undo the last change to the list; again: redo |
 
-Install it from the repo root. No administrator rights:
+## Install
+
+From the repo root. No administrator rights:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File recorder\native\install.ps1
 ```
 
-This adds a "Wasabi" desktop shortcut. The "Recorder" shortcut to the Python version stays. To undo it, run the same command with `-Uninstall`. If `Wasabi.exe` is missing it is built first, which needs LLVM-MinGW: `winget install MartinStorsjo.LLVM-MinGW.UCRT`. After changing the source, run `native\build.ps1`.
+This adds a "Wasabi" desktop shortcut and lists Wasabi under "Open with" for audio files; your default programs stay as they are. If `Wasabi.exe` is missing it is built first, which needs LLVM-MinGW: `winget install MartinStorsjo.LLVM-MinGW.UCRT`. After changing the source, run `native\build.ps1`.
 
 If sound starts many seconds late just after you open it, Windows is slow to open the speaker. Leave Wasabi open: it keeps the speaker ready, so later starts are immediate.
 
-## Install (Python version)
-
-Needs a Python that comes with Tk 9, such as 3.15 from python.org, and internet the first time. To check yours: `py -3 -c "import tkinter; print(tkinter.TkVersion)"`. No administrator rights. From the repo root:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File recorder\install.ps1
-```
-
-[install.ps1](install.ps1) creates `venv\` in this folder from [requirements.txt](requirements.txt), and a "Recorder" desktop shortcut. After updating the repo, run it again.
-
 ## Settings
 
-Recordings go to `Documents\Recordings`. To change that, set `RECORDINGS_DIR` in the `.env` file at the repo root (see [.env.example](../.env.example)) and reopen the recorder.
+Recordings go to `Documents\Recordings`. To change that, set `RECORDINGS_DIR` in the `.env` file at the repo root (see [.env.example](../.env.example)) and reopen Wasabi.
 
 Window position, folder, volume, equalizer, microphone and the other choices are kept in `%APPDATA%\Workstation\recorder.json`. Delete it to start fresh. Bookmarks are in `bookmarks.json` beside it, and your own list and queue in `list.m3u8` and `queue.m3u8`.
 
@@ -138,4 +128,4 @@ Turn the microphone on in Settings > Privacy & security > Microphone, including 
 
 ## Uninstall
 
-Delete the desktop shortcut and the `venv` folder. For the settings and bookmarks too, delete `recorder.json` and `bookmarks.json` in `%APPDATA%\Workstation`. Recordings are not touched.
+Run the install command with `-Uninstall` added: it removes the desktop shortcut and the "Open with" entries. For the settings, bookmarks, list and queue too, delete `recorder.json`, `bookmarks.json`, `list.m3u8` and `queue.m3u8` in `%APPDATA%\Workstation`. Recordings are not touched.

@@ -1,4 +1,4 @@
-// Files, settings, bookmarks, playlist and queue. The rules are the same as in the Python version.
+// Files, settings, bookmarks, playlist and queue. Settings and bookmark files that already exist must keep loading.
 #include "core.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -309,7 +309,7 @@ Str recordings_dir(const Str& env_file) {
         }
     }
     variable(L"USERPROFILE", value);
-    return full_path(inside(value, L"Documents\\Recordings"));  // not the OneDrive one, as in the Python version
+    return full_path(inside(value, L"Documents\\Recordings"));  // not the OneDrive one
 }
 
 // ---------------------------------------------------------------- JSON, only as much as our two files need

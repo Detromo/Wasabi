@@ -28,7 +28,7 @@ struct Track {
     Str label() const;  // "Artist - Title", or the title, or the stem
 };
 
-struct Settings {  // same file and names as the Python version, so nothing is lost; new names at the end
+struct Settings {  // never rename the file or a name, existing settings must keep loading; new names at the end
     int x = -99999, y = -99999;
     Str folder, mic;  // empty: recordings folder, default microphone
     int volume = 70;
@@ -61,7 +61,7 @@ struct Settings {  // same file and names as the Python version, so nothing is l
     bool save(const Str& file) const;  // through a temporary file, so it is never half written
 };
 
-class Bookmarks {  // same file as the Python version: {normalised path: [seconds]}
+class Bookmarks {  // {normalised path: [seconds]}; keep the format, existing files must load
 public:
     explicit Bookmarks(const Str& file);
     const std::vector<double>& of(const Str& path) const;

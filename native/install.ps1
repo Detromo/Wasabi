@@ -31,7 +31,7 @@ if ($Uninstall) {
     return
 }
 
-# Replace only a shortcut to this program. The Python version's own shortcut, Recorder, stays.
+# Replace only a shortcut into this folder: a "Wasabi" shortcut to something else stays.
 if ($null -ne $target -and -not $target.StartsWith("$folder\", [StringComparison]::OrdinalIgnoreCase)) {
     throw "The desktop already has a shortcut ""Wasabi"" to something else ($target). Rename it and run this again."
 }
