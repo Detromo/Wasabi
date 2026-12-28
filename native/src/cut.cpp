@@ -68,7 +68,11 @@ bool App::cut_check() {
 }
 
 void App::cut_go(double seconds) {
-    cursor = std::clamp(seconds, 0.0, std::max(0.0, total()));
+    // No limit while the length is not known: the scan has not read it, and the waveform has none yet, or only what it
+    // has read so far. seek() and the player cope with a place beyond the end
+    const double all = total();
+    const bool unknown = all <= 0 || (list.at(cut_track).seconds <= 0 && wave->busy());
+    cursor = unknown ? std::max(0.0, seconds) : std::clamp(seconds, 0.0, all);
     if (!playing) resume = -1;
     seek(cursor);
     dirty_all();

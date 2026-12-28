@@ -2,15 +2,19 @@
 #pragma once
 #include <memory>
 #include <thread>
+#include "access.h"
 #include "audio.h"
 #include "core.h"
 #include "shell.h"
 #include "skin.h"
+#include "sleep.h"
 
 constexpr Color GREEN = RGB(0x35, 0xe8, 0x67), RED = RGB(0xff, 0x3b, 0x3b), BLUE = RGB(0x7f, 0xd0, 0xff), WHITE = 0xffffff;
 constexpr double NONE = -1;  // an unmarked side of the clip
+// Posted to the window: a screen reader's press, and a FLAC that is done (WM_APP + 8 is the stations')
+constexpr UINT WM_PRESS = WM_APP + 9, WM_CONVERTED = WM_APP + 10;
 
-enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Clip, Mute, Gain, Volume, Seek, Fader, Level, Rows, Wave };
+enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Clip, Mute, Gain, Volume, Seek, Fader, Level, Rows, Wave, Text };  // Text: title and messages
 struct Spotted { On on = On::Nothing; int i = 0; };
 constexpr int EDIT_TIME = -100, EDIT_PRESET = -101;  // App::edit_what, besides levels and tracks
 
@@ -32,6 +36,17 @@ struct Scan {  // shared with the background thread, which may outlive its turn 
     bool quit = false, lost = false;  // lost: a cue sheet could not be read
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ~Scan() { CloseHandle(done); }
+};
+
+struct App;
+struct Reader : AccessHost {  // the controls, for a screen reader (draw.cpp)
+    App& app;
+    explicit Reader(App& a) : app(a) {}
+    int count() override;
+    bool item(int, AccessItem&) override;
+    int at(POINT) override;
+    int focus() override;
+    void press(int) override;
 };
 
 struct App {
@@ -125,7 +140,7 @@ struct App {
     // app.cpp: start, windows messages, actions
     bool start(HINSTANCE);
     LRESULT handle(UINT, WPARAM, LPARAM);
-    void close();
+    void close(bool session_ends = false);
     void resize(int x, int y);
     void resize();
     void run(ButtonId);
@@ -163,7 +178,8 @@ struct App {
     void mute();
     int volume_before = 70;
     void ask_mic(int level = -1, int muted = -1);
-    bool mic_muted() const { return mic->level() >= 0 && mic->muted(); }
+    bool mic_unused() const { return recorder ? taping.playing : set.record_playing; }  // other programs are recorded, or next
+    bool mic_muted() const { return !mic_unused() && mic->level() >= 0 && mic->muted(); }
     bool live() const { return recorder ? !recorder->paused() : playing && !player->paused(); }
     double position() const { return playing ? player->seconds() : cursor; }
     double clock_seconds() const { return recorder ? recorder->seconds() : !playing ? 0 : drag_seconds >= 0 ? drag_seconds : player->seconds(); }
@@ -171,6 +187,50 @@ struct App {
     void record();
     void stop_recording();
     void add_file(const Str& path, double seconds);
+    RecordOptions taping;              // of the recording going on: read when it started
+    bool taping_flac = false;
+    std::vector<Str> converting;       // WAVs being made into FLAC, by threads in savers
+    volatile bool flac_quit = false;   // Windows is shutting down: keep the WAV
+    ULONGLONG spare = 256ull << 20;   // free space a conversion leaves, so that it cannot make a recording fail
+    bool leaving = false;             // the window was asked to close and waits for a FLAC
+    void make_flac(const Str& wav);
+    void no_flac(const Str& why);
+    void converted(void*);
+    void finish_flacs();
+    bool finish_first();              // true: not to be closed yet
+    void save_state();                // the lists and settings, as at closing
+    void stop_keeping_place();        // Play goes on there, also after a restart
+
+    // sleep timer: fades through sound() and never changes set.volume
+    SleepTimer sleeper;
+    int sleep_minutes = 0;
+    double sleep_level = 1;
+    unsigned minute_ms = 60000;        // shorter only for tests
+    unsigned scan_ms = 0;              // longer only for tests: the scan of lengths and tags starts this late
+    void set_sleep(int minutes);
+    void sleep_tick();
+    void stay_awake(const wchar_t* why = L"Sleep timer off, playing on");  // while it fades: the timer is off
+    int sleep_shown = 0;               // minutes left, as last drawn
+    Str notice;                        // stays until a click or key, under any other message
+    enum class Note { None, Flac, Music, Recording, Closing };  // what notice is about
+    Note note = Note::None;
+    void keep(const Str&, Note);
+    void drop(Note);                   // takes notice away if it is about this
+    void message_news();               // tells a screen reader
+
+    // screen reader
+    Reader reader{*this};
+    bool closing = false;
+    TrackId told_row = -1;
+    int told_at = -1;
+    unsigned told_on = 0;
+    int told_values[20]{};
+    Str tip_text;
+    Str name_of(Spotted) const;        // for tooltips and the screen reader
+    std::vector<Spotted> controls() const;  // without the rows, which come after them
+    RECT area_of(Spotted) const;       // window pixels; empty: not drawn
+    void announce();
+    void pressed_by_reader(int on, int which);
 
     void set_fader(int i, int value);
     int fader(int i) const { return i < BANDS ? set.eq_bands[i] : i == BANDS ? set.preamp : set.balance; }
@@ -192,8 +252,9 @@ struct App {
     void keep_lists();  // for the next start
     bool requeue(const std::vector<Str>& paths, const Str& also);  // true: the list got more rows
     int sort_later = -1;  // sort once more when all titles are known
-    void main_menu();
-    void row_menu();
+    void main_menu(bool keyboard = false);
+    void row_menu(bool keyboard = false);
+    POINT menu_at(bool keyboard, bool row);
     void after_list(TrackId select = -1);
     void refilter(TrackId select = -1);
     void scan();
@@ -264,6 +325,11 @@ struct App {
     void draw_button(HDC, ButtonId);
     void draw_main(HDC);
     void draw_title(HDC);
+    Str note_shown() const;
+    void title_lines(Str& title, Str& info);
+    float wrap(const Str& note, size_t& cut, bool& all);  // up to two lines; the size of the letters
+    bool fits(const Str& note);
+    std::vector<Str> row_names(int first, int last);  // of view rows; with the ending where two look alike
     void draw_visual(HDC);
     void show_visual();
     void main_back(HDC, const RECT&);

@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0A00
 #include "app.h"
 #include "cue.h"
+#include "flac_write.h"
 #include <windowsx.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -9,6 +10,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <mmdeviceapi.h>
 #include <algorithm>
 #include <cwctype>
 #include <map>
@@ -20,7 +22,8 @@ extern "C" char* __cxa_demangle(const char*, char*, size_t*, int* status) {
 }
 
 constexpr UINT WM_SCANNED = WM_APP + 3, WM_SAVED = WM_APP + 4;
-enum Timer { T_TICK = 1, T_MESSAGE, T_FILES, T_MIC };
+enum Timer { T_TICK = 1, T_MESSAGE, T_FILES, T_MIC, T_SLEEP, T_NOTE };
+static const int SLEEPS[] = {0, 15, 30, 45, 60, 90};  // minutes
 static const wchar_t* const CLASS = L"WorkstationRecorder";
 static const struct { const wchar_t* name; int db[BANDS]; } PRESETS[] = {
     {L"Flat", {}}, {L"Voice", {-10, -6, -2, 0, 1, 4, 4, 1, 0, -2}}, {L"Bass", {7, 6, 4, 1}},
@@ -28,6 +31,25 @@ static const struct { const wchar_t* name; int db[BANDS]; } PRESETS[] = {
 static const double SPEEDS[] = {0.75, 1, 1.25, 1.5, 1.75, 2};
 static const wchar_t* const HOTKEYS[] = {L"Ctrl+Alt+R", L"Ctrl+Alt+F9", L"Ctrl+Shift+F9", L"off"};
 static App* app;
+
+// The speaker Windows plays on, where other programs are heard. Empty if Windows does not say
+static Str default_speaker() {
+    static const PROPERTYKEY NAME = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+    IMMDeviceEnumerator* all = nullptr;
+    IMMDevice* device = nullptr;
+    IPropertyStore* store = nullptr;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    Str name;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all))) &&
+        SUCCEEDED(all->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) &&
+        SUCCEEDED(store->GetValue(NAME, &v)) && v.vt == VT_LPWSTR && v.pwszVal) name = v.pwszVal;
+    PropVariantClear(&v);
+    if (store) store->Release();
+    if (device) device->Release();
+    if (all) all->Release();
+    return name;
+}
 
 static Str folder_of(const Str& path) { return path.substr(0, path.find_last_of(L'\\')); }
 static Str file_name(const Str& path) { return path.substr(path.find_last_of(L'\\') + 1); }
@@ -63,7 +85,8 @@ Source App::source(TrackId id, int number) {  // of a cue track that was resolve
 
 Sound App::sound() const {
     Sound s;
-    s.volume = set.volume;
+    s.volume = int(set.volume * sleep_level + 0.5);
+    s.leveller = set.leveller;
     s.speed = set.speed;
     s.balance = set.balance;
     s.fade = set.fade;
@@ -77,6 +100,8 @@ Sound App::sound() const {
 void App::play(TrackId id, double at, bool paused, bool by_user) {
     if (recorder) return say(L"Locked while recording");
     if (id < 0) return say(L"Nothing to play");
+    drop(Note::Music);  // it plays again, whatever asked for it
+    if (by_user) stay_awake();
     if (by_user) {
         failures = 0;
         list.reshuffle(id);
@@ -185,6 +210,7 @@ void App::play_key() {
 void App::pause() {
     if (recorder) recorder->pause(!recorder->paused());
     else if (playing) {
+        if (player->paused()) stay_awake();
         if (player->paused() && to > 0 && player->seconds() > to - 0.005) seek(std::max(0.0, from));
         player->pause(!player->paused());
     } else return;
@@ -205,16 +231,19 @@ void App::toggle_stop_after() {
 void App::skip(int delta) {
     failures = 0;
     if (recorder) return say(L"Locked while recording");
+    stay_awake();
     TrackId id = list.step(current, delta, false);
     if (id >= 0) follow(id);
 }
 void App::seek(double seconds) {
     if (!playing) return;
+    stay_awake();
     double all = list.at(current).seconds;
     player->seek(std::max(0.0, all > 0 ? std::min(seconds, all - 0.2) : seconds));
     dirty_live();
 }
 void App::set_volume(int v) {
+    stay_awake(L"Sleep timer off");
     set.volume = std::clamp(v, 0, 100);
     send_sound();
     dirty_slider(skin().volume);
@@ -364,10 +393,17 @@ void App::record() {
     halt(true);
     clipped = false;
     level = level_peak = 0;
-    recorder = std::make_unique<Recorder>(window, out, set.mic);
-    dismiss();
+    taping = {set.record_stereo, set.record_48k, set.record_playing, L""};  // other programs play on Windows' default speaker
+    taping_flac = set.record_flac;
+    recorder = std::make_unique<Recorder>(window, out, set.mic, taping);
+    if (note != Note::Flac || !problem.empty()) dismiss();  // the record hotkey does not say that it was seen
     ask_mic();
-    SetTimer(window, T_MIC, 1000, nullptr);  // muted in Windows? Also asked in the background and in a pause
+    if (!taping.playing) SetTimer(window, T_MIC, 1000, nullptr);  // muted in Windows? Also asked in the background and in a pause
+    else {
+        const Str start = L"Recording other programs, not Wasabi", speaker = default_speaker();
+        const Str heard = start + L". Heard on: " + speaker;
+        say(!speaker.empty() && fits(heard) ? heard : start);
+    }
     show();
 }
 void App::stop_recording() {
@@ -376,15 +412,18 @@ void App::stop_recording() {
     Str path = done->stop(), error = done->error();
     level = level_peak = 0;
     ask_mic();  // back to the chosen microphone
+    drop(Note::Recording);
     if (!path.empty()) {
         add_file(path, done->seconds());
         cut_follow();
     }
     show();
     if (!error.empty()) fail(path.empty() ? L"Cannot record" : L"Recording stopped", error);
-    else say(path.empty() ? L"Nothing was recorded" : L"Saved " + file_name(path));
+    else say(path.empty() ? L"Nothing was recorded" : L"Saved " + file_name(path) + (taping_flac ? L". Making the FLAC\u2026" : L""));
+    if (taping_flac && !path.empty()) make_flac(path);
 }
 void App::ask_mic(int level, int muted) {
+    if (mic_unused()) return;
     mic->ask(watched_mic(recorder ? recorder->mic_id() : Str(), set.mic), level, muted);
 }
 // List and select a file this program just made, if its folder is open.
@@ -396,6 +435,176 @@ void App::add_file(const Str& path, double seconds) {
     auto found = list.find(text);
     if (std::find(found.begin(), found.end(), id) == found.end()) SetWindowTextW(find_box, L"");
     after_list(id);
+}
+
+// ---- FLAC: the WAV is listed at once and becomes a FLAC on a thread in savers
+
+struct Converted { Str wav, flac, error; };
+static ULONGLONG size_of(const Str& file) {
+    WIN32_FILE_ATTRIBUTE_DATA about;
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &about)) return 0;
+    return ULONGLONG(about.nFileSizeHigh) << 32 | about.nFileSizeLow;
+}
+void App::make_flac(const Str& wav) {
+    ULONGLONG need = spare + size_of(wav);  // a FLAC is never much larger than its WAV
+    for (const Str& other : converting) need += size_of(other);
+    ULARGE_INTEGER room;
+    if (GetDiskFreeSpaceExW((folder_of(wav) + L"\\").c_str(), &room, nullptr, nullptr) && room.QuadPart < need) return no_flac(L"the disk is nearly full");
+    converting.push_back(wav);
+    savers.emplace_back([wav, this] {
+        auto* done = new Converted{wav, {}, {}};
+        done->flac = flac_from_wav(wav, done->error, &flac_quit);
+        if (!PostMessageW(window, WM_CONVERTED, 0, LPARAM(done))) delete done;
+    });
+    dirty_live();
+}
+void App::no_flac(const Str& why) {
+    Str text = L"Not made into FLAC. Your recording is safe as a WAV file";
+    keep(fits(text + L": " + why) ? text + L": " + why : text, Note::Flac);
+}
+void App::converted(void* result) {
+    std::unique_ptr<Converted> done(static_cast<Converted*>(result));
+    auto making = std::find(converting.begin(), converting.end(), done->wav);
+    if (making != converting.end()) converting.erase(making);
+    auto ends = [&] {  // the window may be waiting for this one to close
+        if (leaving && !closing && converting.empty()) DestroyWindow(window);
+    };
+    dirty_live();
+    if (done->flac.empty()) {  // and no second try
+        if (!closing) no_flac(done->error);
+        return ends();
+    }
+    std::vector<TrackId> rows;  // every row of that WAV: listed, kept for Ctrl+Z, or open
+    auto look = [&](TrackId id) {
+        if (id >= 0 && same(list.at(id).path, done->wav) && std::find(rows.begin(), rows.end(), id) == rows.end()) rows.push_back(id);
+    };
+    for (TrackId id : list.tracks) look(id);
+    const size_t listed = rows.size();
+    for (TrackId id : undone.tracks) look(id);
+    look(current);
+    look(cut_track);
+    Released was;
+    if (!rows.empty() && !closing) was = release(rows[0]);  // a WAV that was playing goes only once it is let go of
+    bool kept = GetFileAttributesW(done->wav.c_str()) != INVALID_FILE_ATTRIBUTES, added = false;
+    if (!kept) {  // as after a rename: the same row, and the bookmarks go along
+        auto times = marks->of(done->wav);
+        if (!times.empty()) marks->put(done->wav, {}), marks->put(done->flac, times);
+        for (TrackId id : rows) list.at(id).path = done->flac;
+        if (listed && list.folder.empty()) edited();
+    }
+    if ((kept || !listed) && same(list.folder, folder_of(done->flac))) added = list.add(done->flac) >= 0;
+    if (closing) return;
+    if (added) after_list();
+    else {  // only a name changed: what is typed or selected stays
+        if (!kept && listed && set.own_list) keep_lists();
+        plan_next();
+        scan();
+        dirty_all();
+    }
+    if (was.at >= 0) play(was.track, was.at, was.paused, false);
+    if (was.cut) cut_load();
+    say(kept ? Str(L"FLAC saved. The WAV could not be deleted") : L"Saved " + file_name(done->flac));
+    ends();
+}
+// Closing waits for a FLAC that is being made, and takes its result: the list and bookmarks must name the new file
+void App::finish_flacs() {
+    if (converting.empty()) return;
+    for (auto& t : savers) t.join();
+    savers.clear();
+    for (MSG m; PeekMessageW(&m, window, WM_CONVERTED, WM_CONVERTED, PM_REMOVE);) converted(reinterpret_cast<void*>(m.lParam));
+}
+void App::stop_keeping_place() {
+    if (!playing) return;
+    resume = current, resume_at = player->seconds();
+    halt(true);
+    show();
+}
+// The window was asked to close. With a FLAC to make it stays, silent and saved, until that is done: the window goes
+// on answering, so Windows can still say that it shuts down.
+bool App::finish_first() {
+    if (leaving) return true;
+    if (recorder && (taping_flac || !converting.empty())) stop_recording();  // the window takes no input while it waits
+    if (converting.empty()) return false;
+    leaving = true;
+    stop_keeping_place();
+    save_state();
+    if (shaded) shaded = false, resize();  // the strip has no room for it
+    show_window();
+    keep(L"Finishing the FLAC\u2026", Note::Closing);
+    EnableWindow(window, FALSE);
+    return true;
+}
+
+// ---- sleep timer
+
+void App::set_sleep(int minutes) {
+    sleep_minutes = minutes;
+    sleeper.end = minutes ? GetTickCount64() + ULONGLONG(minutes) * minute_ms : 0;
+    sleep_level = 1;
+    send_sound();
+    sleep_tick();
+}
+void App::sleep_tick() {
+    ULONGLONG now = GetTickCount64();
+    if (sleeper.over(now)) {
+        if (recorder) keep(L"Sleep time is up. Recording goes on until you stop it", Note::Recording);  // a recording is never touched
+        else if (playing) {
+            resume = current, resume_at = player->seconds();  // Play goes on here, also after a restart
+            stop();
+            keep(L"Sleep timer stopped the music", Note::Music);
+        } else say(L"Sleep timer: time is up");
+        return set_sleep(0);  // full loudness again, for the next Play
+    }
+    double level = recorder ? 1 : sleeper.level(now);
+    if (level != sleep_level) sleep_level = level, send_sound();
+    const int minutes = sleeper.end ? int((sleeper.end - now + minute_ms - 1) / minute_ms) : 0;
+    if (minutes != sleep_shown) sleep_shown = minutes, dirty_live();
+    if (!sleeper.end) KillTimer(window, T_SLEEP);
+    else {  // for the fade, and when the number of minutes changes. Never long: a timer may not count the PC's sleep
+        unsigned wait = std::min({sleeper.wait(now), unsigned((sleeper.end - now - 1) % minute_ms) + 1, 60000u});
+        SetTimer(window, T_SLEEP, std::max(1u, wait), nullptr);
+    }
+}
+void App::stay_awake(const wchar_t* why) {
+    if (recorder || !sleeper.end || sleeper.level(GetTickCount64()) >= 1) return;
+    set_sleep(0);
+    say(why);
+}
+
+// ---- screen reader
+
+void App::announce() {
+    if (closing) return;
+    TrackId row = open(Panel::Playlist) ? selected() : -1;
+    int at = row >= 0 ? int(controls().size()) + chosen : -1;
+    if (row != told_row || at != told_at) {
+        told_row = row, told_at = at;
+        if (row >= 0) {
+            access_news(window, EVENT_OBJECT_SELECTION, at);
+            if (GetFocus() == window) access_news(window, EVENT_OBJECT_FOCUS, at);
+        }
+    }
+    // Only what changed is told: toggles as states, the rest as values
+    static const ButtonId toggles[] = {B_EQ, B_SKINS, B_SHUFFLE, B_CUT, B_PLAYLIST, B_EQ_ON, B_BOOST, B_RECORD};
+    unsigned on = mic_muted();
+    for (int i = 0; i < 8; i++) on |= unsigned(lit(toggles[i]) == 1) << (i + 1);
+    int values[20] = {set.repeat[0] + set.repeat[1] * 256, int(set.speed * 100), set.visual[0] + set.visual[1] * 256, set.volume,
+                      mic_unused() ? -1 : mic->level(), set.preamp, set.balance};
+    std::copy(set.eq_bands, set.eq_bands + BANDS, values + 7);
+    unsigned changed = on ^ told_on;
+    if (!changed && std::equal(values, values + 20, told_values)) return;
+    told_on = on;
+    auto all = controls();
+    for (int i = 0; i < int(all.size()); i++) {
+        const Spotted s = all[i];
+        bool state = s.on == On::Mute && changed & 1;
+        for (int t = 0; t < 8; t++) state |= s.on == On::Button && s.i == toggles[t] && changed >> (t + 1) & 1;
+        if (state) access_news(window, EVENT_OBJECT_STATECHANGE, i);
+        const int which = s.on == On::Button && s.i == B_REPEAT ? 0 : s.on == On::Speed ? 1 : s.on == On::Visual ? 2 : s.on == On::Volume ? 3
+                        : s.on == On::Gain ? 4 : s.on != On::Fader ? -1 : s.i == BANDS ? 5 : s.i > BANDS ? 6 : 7 + s.i;
+        if (which >= 0 && values[which] != told_values[which]) access_news(window, EVENT_OBJECT_VALUECHANGE, i);
+    }
+    std::copy(values, values + 20, told_values);
 }
 
 // ---- clips and bookmarks
@@ -432,8 +641,10 @@ void App::save(bool remove) {
     Piece piece = piece_of(t);
     double start = std::max(0.0, from), finish = to;
     auto times = carry_over(marks->of(path), start, finish, remove);
-    for (auto& t : savers) t.join();
-    savers.clear();
+    if (converting.empty()) {  // else the window would wait for the FLAC
+        for (auto& t : savers) t.join();
+        savers.clear();
+    }
     saving = true;
     savers.emplace_back([=, this, boost = set.boost] {
         auto* done = new Saved{{}, {}, UNKNOWN, times};
@@ -822,12 +1033,13 @@ void App::scan() {
     TrackId after = current >= 0 ? list.step(current, 1, true, true) : -1;
     std::stable_partition(todo.begin(), todo.end(), [&](auto& t) { return t.id == current || t.id == after; });
     scanning = std::make_shared<Scan>();
-    scanner = std::thread([todo = std::move(todo), scan = scanning, window = window] {
+    scanner = std::thread([todo = std::move(todo), scan = scanning, window = window, late = scan_ms] {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         std::map<Str, std::vector<CueTrack>> sheets;  // each is read once
         std::map<Str, std::pair<double, Tags>> files;  // each sound file of cue tracks is measured once
         auto stopped = [&] { return __atomic_load_n(&scan->quit, __ATOMIC_RELAXED); };
         auto* batch = new Scanned{false, scan, {}};
+        for (ULONGLONG until = GetTickCount64() + late; !stopped() && GetTickCount64() < until;) Sleep(20);
         ULONGLONG sent = GetTickCount64();
         for (size_t i = 0; i < todo.size() && !stopped(); i++) {
             const Todo& t = todo[i];
@@ -914,6 +1126,8 @@ void App::scanned(void* result) {
 }
 
 bool App::busy(TrackId id) {
+    for (const Str& wav : converting)
+        if (same(wav, list.at(id).audio())) return say(L"Still making the FLAC of that file"), true;
     if (!recorder || !same(list.at(id).audio(), recorder->path())) return false;
     say(L"That file is being recorded");
     return true;
@@ -963,6 +1177,7 @@ static LRESULT CALLBACK edit_keys(HWND box, UINT m, WPARAM w, LPARAM l) {
     }
     if (m == WM_KEYDOWN && find && (w == VK_UP || w == VK_DOWN)) {
         app->choose(std::clamp(app->chosen + (w == VK_DOWN ? 1 : -1), app->view.empty() ? -1 : 0, int(app->view.size()) - 1));
+        app->announce();
         return 0;
     }
     if (m == WM_CHAR && (w == L'\r' || w == 27)) return 0;  // no beep
@@ -982,6 +1197,7 @@ void App::edit_box(int what, RECT r, const Str& text, float size, Face face, boo
     SetWindowTextW(edit, text.c_str());
     SetWindowPos(edit, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
     SendMessageW(edit, EM_SETSEL, 0, -1);
+    access_name(edit, what == EDIT_TIME ? L"Time to go to" : what == EDIT_PRESET ? L"Name for these levels" : what < 0 ? L"Level" : L"New file name");
     SetFocus(edit);
 }
 void App::cancel_edit() {
@@ -1310,7 +1526,16 @@ void App::list_menu() {
         case 5: list.queue.clear(); queue_waiting.clear(); plan_next(); return dirty_all();
     }
 }
-void App::row_menu() {
+// At the mouse, or for the keyboard at the window: under the chosen row, or by the title bar
+POINT App::menu_at(bool keyboard, bool row) {
+    POINT p{};
+    if (!keyboard) return GetCursorPos(&p), p;
+    Box area = row ? rows_area() : Box{};
+    p = row ? POINT{u(area.x + 30), u(area.y) + std::clamp(chosen - top_row + 1, 1, room()) * row_height()} : POINT{u(8), u(BAR_H)};
+    ClientToScreen(window, &p);
+    return p;
+}
+void App::row_menu(bool keyboard) {
     TrackId id = selected();
     if (id < 0) return;
     auto ids = picks();
@@ -1330,8 +1555,8 @@ void App::row_menu() {
     if (one) add(menu, 3, L"Rename the file\tF2");
     add(menu, 4, one ? L"Delete the file\tDel" : L"Delete these files\tDel");
     if (one) add(menu, 8, L"Show in Explorer");
-    POINT p;
-    GetCursorPos(&p);
+    if (keyboard) add_line(menu), add(menu, 11, L"Wasabi menu\u2026");  // the mouse reaches it above the list
+    POINT p = menu_at(keyboard, true);
     int choice = popup(window, menu, p.x, p.y);
     if (choice == 1) play(id);
     else if (choice == 2) toggle_queue(ids);
@@ -1348,32 +1573,47 @@ void App::row_menu() {
         ShellExecuteW(window, nullptr, L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     } else if (choice == 9) choose_all();
     else if (choice == 10) undo();
+    else if (choice == 11) main_menu(true);
 }
-void App::main_menu() {
+void App::main_menu(bool keyboard) {
     auto mics = microphones(), outs = speakers();
     HMENU menu = CreatePopupMenu(), m = CreatePopupMenu(), o = CreatePopupMenu(), k = CreatePopupMenu();
+    HMENU r = CreatePopupMenu(), z = CreatePopupMenu();
     add(m, 100, L"Default microphone", set.mic.empty());
     for (size_t i = 0; i < mics.size(); i++) add(m, 101 + int(i), escaped(mics[i]), set.mic == mics[i]);
     add(o, 200, L"Windows default", set.output.empty());
     for (size_t i = 0; i < outs.size(); i++) add(o, 201 + int(i), escaped(outs[i]), set.output == outs[i]);
     for (int i = 0; i < 4; i++) add(k, 300 + i, i == 3 ? L"Off" : HOTKEYS[i], set.hotkey == HOTKEYS[i]);
-    add_menu(menu, m, recorder ? L"Microphone for the next recording" : L"Microphone");
+    if (recorder) add(r, 0, L"Locked while recording", false, false);
+    add_menu(r, m, recorder ? L"Microphone for the next recording" : L"Microphone");
+    add_line(r);
+    add(r, 11, L"Record other programs instead of the microphone", set.record_playing, !recorder);
+    add(r, 12, L"Save smaller files, same quality (FLAC)", set.record_flac, !recorder);
+    add(r, 13, set.record_playing ? L"Stereo (always on for other programs)" : L"Stereo (two channels)",
+        set.record_stereo || set.record_playing, !recorder && !set.record_playing);
+    add(r, 14, L"Higher sample rate (48 kHz, larger files)", set.record_48k, !recorder);
+    add_line(r);
+    add_menu(r, k, L"Shortcut key for recording");
+    add_menu(menu, r, L"Recording");
     add_menu(menu, o, L"Play on");
-    add_menu(menu, k, L"Record from any program");
     add(menu, 1, L"Media keys and Windows media controls", set.media_keys);
-    add(menu, 2, L"Even out loudness (ReplayGain)", set.replaygain);
+    add(menu, 2, L"Same loudness for every track (ReplayGain)", set.replaygain);
+    add(menu, 15, L"Make quiet parts louder, loud parts softer", set.leveller);
     add_line(menu);
     add(menu, 7, L"Stop after this track\tCtrl+V", stop_after, playing);
     add(menu, 8, L"Go to a time…\tCtrl+J", false, playing);
     add(menu, 9, L"Show the time left", set.remaining);
     add(menu, 10, L"Fade out when pausing or stopping", set.fade);
+    for (int i = 0; i < 6; i++) add(z, 20 + i, i ? std::to_wstring(SLEEPS[i]) + L" minutes" : Str(L"Off"), sleep_minutes == SLEEPS[i]);
+    ULONGLONG time = GetTickCount64();
+    Str left = sleeper.end > time ? L" (" + clock_text(double((sleeper.end - time + 999) / 1000)) + L" left)" : Str();
+    add_menu(menu, z, (L"Sleep timer" + (left.empty() ? Str(L" (stops the music)") : left)).c_str());
     add_line(menu);
     add(menu, 3, L"Bookmark\tN");
     add(menu, 4, L"Equalizer\tE", set.eq_open);
     add(menu, 5, L"Skins\tK", set.skins);
     add(menu, 6, L"Always on top\tCtrl+T", set.on_top);
-    POINT p;
-    GetCursorPos(&p);
+    POINT p = menu_at(keyboard, false);
     int choice = popup(window, menu, p.x, p.y);
     if (choice >= 300) {
         set.hotkey = HOTKEYS[choice - 300];
@@ -1385,6 +1625,28 @@ void App::main_menu() {
     } else if (choice >= 100) {
         set.mic = choice == 100 ? L"" : mics[choice - 101];
         ask_mic();
+    } else if (choice >= 20) {
+        int minutes = SLEEPS[choice - 20];
+        set_sleep(minutes);
+        say(minutes ? L"Sleep timer: stops in " + std::to_wstring(minutes) + L" minutes" : Str(L"Sleep timer off"));
+    } else if (choice == 11) {
+        set.record_playing = !set.record_playing;
+        ask_mic();  // the microphone's level was not followed while it was not to be used
+        dirty_all();
+        say(set.record_playing ? L"Next recordings: other programs, not the mic" : L"Next recordings: the microphone");
+    } else if (choice == 12) {
+        set.record_flac = !set.record_flac;
+        say(set.record_flac ? L"Next recordings: FLAC" : L"Next recordings: WAV");
+    } else if (choice == 13) {
+        set.record_stereo = !set.record_stereo;
+        say(set.record_stereo ? L"Next recordings: stereo" : L"Next recordings: mono");
+    } else if (choice == 14) {
+        set.record_48k = !set.record_48k;
+        say(set.record_48k ? L"Next recordings: 48 kHz" : L"Next recordings: 44.1 kHz");
+    } else if (choice == 15) {
+        set.leveller = !set.leveller;
+        send_sound();
+        say(set.leveller ? L"Quiet and loud parts evened out" : L"Quiet and loud parts as in the file");
     } else if (choice == 1) {
         set.media_keys = !set.media_keys;
         name_window();
@@ -1409,6 +1671,23 @@ void App::say(const Str& text) {
     if (!problem.empty()) return;  // a failed recording stays up until it has been seen
     message = text;
     SetTimer(window, T_MESSAGE, 4000, nullptr);
+    message_news();
+    dirty_live();
+}
+void App::message_news() {
+    auto all = controls();
+    for (int i = 0; i < int(all.size()); i++)
+        if (all[i].on == On::Text) access_news(window, EVENT_OBJECT_NAMECHANGE, i);
+}
+void App::keep(const Str& text, Note kind) {
+    // A failed FLAC that was not seen yet is not given up for news of the sleep timer
+    if (note == Note::Flac && (kind == Note::Music || kind == Note::Recording)) return;
+    notice = text, note = kind;
+    // It would hide what is being recorded for as long as the recording goes on
+    if (kind == Note::Recording) SetTimer(window, T_NOTE, 30000, nullptr);
+    if (shaded) dirty_all();
+    if (problem.empty()) message.clear(), KillTimer(window, T_MESSAGE);  // a failed recording keeps its place
+    message_news();
     dirty_live();
 }
 // A recording failed: keep saying so until a click or a key here. The window comes up without taking the keyboard.
@@ -1419,13 +1698,23 @@ void App::fail(const Str& what, const Str& why) {
     if (shaded) shaded = false, resize();  // the strip has no room for it
     name_window();
     show_window();
+    message_news();
     dirty_live();
 }
 void App::dismiss() {
-    if (problem.empty()) return;
+    if (problem.empty()) {
+        if (!shaded) drop(note);  // the strip does not show it: it waits for the window
+        return;
+    }
     problem.clear();
     message.clear();
     name_window();
+    dirty_live();
+}
+void App::drop(Note kind) {
+    if (note != kind || notice.empty()) return;
+    notice.clear(), note = Note::None;
+    message_news();
     dirty_live();
 }
 void App::name_window() {  // seen in the taskbar
@@ -1502,19 +1791,12 @@ void App::show_window() {
 
 // A short explanation of what is under the mouse. The tip window is made the first time it is needed.
 void App::hover(float x, float y) {
-    static const wchar_t* const names[BUTTONS] = {
-        L"Equalizer (E)", L"Skins (K)", L"Minimize", L"Shrink to a strip, or back", L"Close", L"Previous (Z)", L"Play (X)", L"Pause (C)", L"Stop (V)",
-        L"Next (B)", L"Record, or stop and save (R)", L"Play in random order", L"Repeat: off, all, one", L"Cut out a clip", L"Playlist (Ctrl+F finds)",
-        L"Equalizer on or off", L"All levels to 0", L"Choose or save a sound", L"Zoom out (-)", L"Zoom in (+)", L"Show the marked section",
-        L"Show the whole file", L"Remove the marks (Esc)", L"Make saved clips as loud as possible", L"Save without the marked section (Ctrl+X)",
-        L"Save the marked section (S)", L"Open a folder (Ctrl+O)", L"Read the list again", L"Sort by name, date, title, album or folder", L"Playlists, queue and sorting"};
     Spotted now = pressed ? Spotted{} : spot(x, y);
     if (now.on == tip_for.on && now.i == tip_for.i) return;
     tip_for = now;
-    const wchar_t* text = now.on == On::Button ? names[now.i] : now.on == On::Speed ? L"Playback speed ([ and ])" : now.on == On::Visual ? L"Spectrum, waveform or off"
-        : now.on == On::Clock ? L"Time played or time left" : now.on == On::Clip ? L"Lights when the microphone was too loud. Click to reset"
-        : now.on == On::Mute ? L"Microphone on or off" : now.on == On::Gain ? L"Microphone level" : now.on == On::Volume ? L"Volume (the wheel works anywhere up here)"
-        : now.on == On::Level ? L"Double-click to type a level" : nullptr;
+    bool told = now.on == On::Button || (now.on >= On::Speed && now.on <= On::Volume) || now.on == On::Level;  // the others explain themselves
+    tip_text = told ? name_of(now) : Str();
+    const wchar_t* text = tip_text.empty() ? nullptr : tip_text.c_str();
     if (!tip) {
         if (!text) return;
         INITCOMMONCONTROLSEX c{sizeof c, ICC_BAR_CLASSES};
@@ -1540,7 +1822,7 @@ void App::run(ButtonId id) {
         case B_SKINS: return toggle(set.skins);
         case B_MINIMIZE: ShowWindow(window, SW_MINIMIZE); return;
         case B_SHADE: shaded = !shaded; return resize();
-        case B_CLOSE: DestroyWindow(window); return;
+        case B_CLOSE: PostMessageW(window, WM_CLOSE, 0, 0); return;
         case B_PREV: return skip(-1);
         case B_PLAY: return play_key();
         case B_PAUSE: return pause();
@@ -1709,7 +1991,11 @@ static void press(App& a, float x, float y, bool twice) {
         }
         case On::Clock: a.set.remaining = !a.set.remaining; a.dirty_live(); break;
         case On::Clip: a.clipped = false; a.dirty_live(); break;
-        case On::Mute: a.ask_mic(-1, !a.mic->muted()); break;
+        case On::Mute:
+        case On::Gain:
+            if (a.mic_unused()) a.say(L"The microphone is not used now");
+            else if (s.on == On::Mute) a.ask_mic(-1, !a.mic->muted());
+            break;
         case On::Seek: if (!a.playing || a.list.at(a.current).seconds <= 0) a.pressed = false; break;
         case On::Rows: {
             int i = a.top_row + int((y - a.rows_area().y - a.skin().rows.pad) * a.scale) / a.row_height();
@@ -1828,7 +2114,19 @@ void App::remote(UINT m, WPARAM w, LPARAM l) {
 LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
     if (m == taskbar_message()) return taskbar_buttons(window, taskbar = live(), true), 0;
     float x = GET_X_LPARAM(l) / scale, y = GET_Y_LPARAM(l) / scale;
+    // Waiting to close: nothing from outside starts anything
+    if (leaving && (m == WM_HOTKEY || m == WM_MEDIA || m == WM_COMMAND || m == WM_COPYDATA || m == WM_DROPFILES)) {
+        if ((m == WM_HOTKEY && w == HOTKEY_RECORD) || m == WM_COPYDATA) show_window();  // whoever asked sees why nothing happens
+        return 0;
+    }
     switch (m) {
+        case WM_CLOSE: if (finish_first()) return 0; break;
+        case WM_POWERBROADCAST: if (w == PBT_APMRESUMEAUTOMATIC && sleeper.end) sleep_tick(); break;  // woken past the time
+        case WM_CONTEXTMENU:  // the Menu key or Shift+F10
+            if (DWORD(l) != DWORD(-1)) break;  // Windows gives -1 in 32 bits, not always widened
+            dismiss();
+            open(Panel::Playlist) && selected() >= 0 ? row_menu(true) : main_menu(true);
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT p;
@@ -1866,6 +2164,11 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 KillTimer(window, w);
                 message.clear();
                 dirty_live();
+            } else if (w == T_NOTE) {
+                KillTimer(window, w);
+                drop(Note::Recording);
+            } else if (w == T_SLEEP) {
+                sleep_tick();
             } else if (w == T_MIC) {
                 ask_mic();
             } else if (w == T_FILES) {
@@ -1937,7 +2240,12 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_ACTIVATE:
             if (LOWORD(w)) ask_mic();  // it may have changed in Windows
             break;
-        case WM_SETFOCUS: return 0;
+        case WM_SETFOCUS: access_news(window, EVENT_OBJECT_FOCUS, reader.focus()); return 0;
+        case WM_GETOBJECT:
+            if (LRESULT answer = access_answer(window, w, l, closing ? nullptr : &reader)) return answer;
+            break;
+        case WM_PRESS: pressed_by_reader(int(w), int(l)); return 0;
+        case WM_CONVERTED: converted(reinterpret_cast<void*>(l)); return 0;
         case WM_SIZE:
             if (w == SIZE_MINIMIZED) KillTimer(window, T_TICK);
             else if (w == SIZE_RESTORED && player) show();
@@ -1987,7 +2295,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             resize(r->left, r->top);
             return 0;
         }
-        case WM_ENDSESSION: if (w) close(); return 0;
+        case WM_ENDSESSION: if (w) close(true); return 0;
         case WM_DESTROY:
             close();
             PostQuitMessage(0);
@@ -1996,25 +2304,55 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(window, m, w, l);
 }
 
-void App::close() {
-    if (!player) return;
+void App::pressed_by_reader(int on, int which) {
+    if (!IsWindowEnabled(window)) return;  // a dialog may have opened since it was asked for
+    dismiss();
+    if (On(on) == On::Rows) {
+        if (std::find(view.begin(), view.end(), which) == view.end()) return;
+        select(which);
+        return play(which);
+    }
+    RECT r = area_of({On(on), which});
+    if (IsRectEmpty(&r)) return;
+    float x = (r.left + r.right) / 2 / scale, y = (r.top + r.bottom) / 2 / scale;  // as a click in its middle
+    ::press(*this, x, y, false);
+    let_go(*this, x, y);
+}
+
+void App::save_state() {
     TrackId last = resume >= 0 ? resume : current;
     if (!keep_last) {
         set.last_file = last >= 0 ? list.at(last).path : L"";
         set.last_at = int(std::clamp(resume >= 0 ? resume_at : playing ? player->seconds() : 0.0, 0.0, 2e6) * 1000);
     }
     keep_lists();
+    RECT r;
+    if (!IsIconic(window) && GetWindowRect(window, &r)) set.x = r.left, set.y = r.top;
+    set.save(data + L"\\recorder.json");
+}
+
+void App::close(bool session_ends) {
+    if (!player) return;
+    closing = true;
+    access_close();
+    flac_quit = session_ends;
+    if (recorder) {
+        Str path = recorder->stop();
+        if (taping_flac && !session_ends && !path.empty()) make_flac(path);
+        recorder.reset();
+    }
+    if (!converting.empty()) {  // only when Windows ends the session: saved before the wait, and again after it
+        stop_keeping_place();
+        save_state();
+        finish_flacs();
+    }
+    save_state();
     media_state(window, MediaState::Off, L"", L"", L"");
-    if (recorder) recorder->stop();
-    recorder.reset();
     halt(true);
     stop_scan(2000);
     cut_unload();
     for (auto& t : savers) t.join();  // closing lets a clip finish
     savers.clear();
-    RECT r;
-    if (!IsIconic(window) && GetWindowRect(window, &r)) set.x = r.left, set.y = r.top;
-    set.save(data + L"\\recorder.json");
     set_media_keys(window, false);
     set_record_hotkey(window, L"off");
     mic.reset();
@@ -2023,7 +2361,9 @@ void App::close() {
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!app || (app->window && h != app->window) || !app->player) return DefWindowProcW(h, m, w, l);
-    return app->handle(m, w, l);
+    LRESULT answer = app->handle(m, w, l);
+    if (app->player) app->announce();
+    return answer;
 }
 
 bool App::start(HINSTANCE module) {
@@ -2048,6 +2388,7 @@ bool App::start(HINSTANCE module) {
     list.deep = set.subfolders;
     list.reverse = set.reverse;
     find_box = make_edit(window, module, 0);
+    access_name(find_box, L"Find in the list");
     POINT at{set.x + 100, set.y + 10};
     HMONITOR monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONULL);
     MONITORINFO area{sizeof area, {}, {}, 0};
@@ -2123,6 +2464,10 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     bool testing = got && got < MAX_PATH * 4;
     if (!testing) got = GetEnvironmentVariableW(L"APPDATA", text, MAX_PATH * 4);
     it.data = Str(text, got) + (testing ? L"" : L"\\Workstation");
+    wchar_t short_minute[8];  // tests of the sleep timer cannot wait a quarter of an hour
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_MINUTE_MS", short_minute, 8) - 1 < 6) it.minute_ms = unsigned(wcstoul(short_minute, nullptr, 10));
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SPARE_MB", short_minute, 8) - 1 < 7) it.spare = ULONGLONG(wcstoul(short_minute, nullptr, 10)) << 20;  // a full disk
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SCAN_MS", short_minute, 8) - 1 < 6) it.scan_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     CreateDirectoryW(it.data.c_str(), nullptr);
     auto files = command_line_files();
     bool only_add = wcsstr(line, L"--add ") == line;

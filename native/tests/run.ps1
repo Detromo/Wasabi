@@ -122,6 +122,22 @@ if ($scripts) { & "$native\build.ps1" -Out "$out\app" -Jobs $Jobs }   # on its o
 & "$native\opus.ps1" -Bin $bin -Jobs $Jobs
 $opus = "$native\build\opus\libopus.a"
 
+# ui_flac_test.py records with a stand-in: the test build just made, with tests\fake_recorder.cpp for its recorder.
+# Into build\test\fake only and under another name, so that it can never be Wasabi.exe.
+if ($scripts | Where-Object { $_.name -eq 'ui_flac_test' }) {
+    $fake = "$out\fake"
+    New-Item -ItemType Directory -Force $fake | Out-Null
+    $strip = '-Os', '-flto'
+    $compile = $strip + @('-std=c++20', '-fno-rtti', '-Werror', '-Wall', '-Wextra', '-DUNICODE', '-D_UNICODE', '-isystem', $third, '-isystem', "$third\opus\include", '-c')
+    & "$bin\clang++.exe" @compile '-DRecorder=RealRecorder' "$src\audio.cpp" -o "$fake\audio.o"   # the real one, unused
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile audio.cpp for the stand-in build' }
+    & "$bin\clang++.exe" @compile "$PSScriptRoot\fake_recorder.cpp" -o "$fake\fake_recorder.o"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile fake_recorder.cpp' }
+    $objects = @(Get-ChildItem $src -Include *.c, *.cpp, *.rc -Recurse | Where-Object { $_.Name -ne 'audio.cpp' } | ForEach-Object { "$out\app\$($_.Name).o" })
+    & "$bin\clang++.exe" @objects "$fake\audio.o" "$fake\fake_recorder.o" $opus @strip -s -static -municode -mwindows '-Wl,--gc-sections' -o "$fake\WasabiFake.exe" -lgdiplus -lgdi32 -lmsimg32 -luser32 -lole32 -loleaut32 -loleacc -lshell32 -lshlwapi -ldwmapi -lcomdlg32 -ladvapi32 -luuid -lpropsys -lcomctl32
+    if ($LASTEXITCODE -ne 0) { throw 'Could not link the stand-in build' }
+}
+
 # Compile: the files of src that are linked, once each, and every test into a folder of its own
 $common = @((Get-Item -LiteralPath $PSCommandPath), (Get-Item -LiteralPath "$native\opus.ps1"), (Get-Item -LiteralPath "$bin\clang++.exe")) +
     @(Get-ChildItem -LiteralPath $third -File) + @(Get-ChildItem -LiteralPath "$third\opus\include" -File)

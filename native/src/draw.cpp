@@ -1,9 +1,13 @@
 // Drawing and where things are. paint() draws whatever touches the dirty region; tick() marks only what moves.
 #include <algorithm>
 #include <cstdio>
+#include <oleacc.h>
 #include "app.h"
 
 static const wchar_t* const HERTZ[SLIDERS] = {L"60", L"125", L"250", L"500", L"1K", L"2K", L"4K", L"8K", L"12K", L"16K", L"PRE", L"BAL"};
+
+static const wchar_t* const SPOKEN[SLIDERS] = {L"60 hertz", L"125 hertz", L"250 hertz", L"500 hertz", L"1 kilohertz", L"2 kilohertz",
+    L"4 kilohertz", L"8 kilohertz", L"12 kilohertz", L"16 kilohertz", L"Preamp", L"Balance"};
 
 static bool inside(const Box& b, float x, float y, float more = 0) {
     return x >= b.x && x < b.x + b.w && y >= b.y - more && y < b.y + b.h + more;
@@ -61,6 +65,213 @@ Spotted App::spot(float x, float y) const {
         if (y > height - 9) return {On::Grip, 0};
     }
     return {y < BAR_H ? On::Move : On::Nothing, 0};
+}
+
+// ---- names and places, for tooltips and the screen reader
+
+Str App::name_of(Spotted s) const {
+    static const wchar_t* const buttons[BUTTONS] = {
+        L"Equalizer (E)", L"Skins (K)", L"Minimize", L"Shrink to a strip, or back", L"Close", L"Previous (Z)", L"Play (X)", L"Pause (C)", L"Stop (V)",
+        L"Next (B)", L"Record, or stop and save (R)", L"Play in random order", L"Repeat: off, all, one", L"Cut out a clip", L"Playlist (Ctrl+F finds)",
+        L"Equalizer on or off", L"All levels to 0", L"Choose or save a sound", L"Zoom out (-)", L"Zoom in (+)", L"Show the marked section",
+        L"Show the whole file", L"Remove the marks (Esc)", L"Make saved clips as loud as possible", L"Save without the marked section (Ctrl+X)",
+        L"Save the marked section (S)", L"Open a folder (Ctrl+O)", L"Read the list again", L"Sort by name, date, title, album or folder", L"Playlists, queue and sorting"};
+    switch (s.on) {
+        case On::Button: return buttons[s.i];
+        case On::Speed: return L"Playback speed ([ and ])";
+        case On::Visual: return L"Spectrum, waveform or off";
+        case On::Clock: return L"Time played or time left";
+        case On::Clip: return L"Lights when the recording was too loud. Click to reset";
+        case On::Mute: return L"Mute the microphone";
+        case On::Gain: return L"Microphone level";
+        case On::Volume: return L"Volume (the wheel works anywhere up here)";
+        case On::Seek: return L"Position in the track";
+        case On::Fader: return SPOKEN[s.i];
+        case On::Level: return L"Double-click to type a level";
+        case On::SkinChip: return Str(L"Skin ") + skins()[s.i].name;
+        default: return L"";
+    }
+}
+
+std::vector<Spotted> App::controls() const {
+    std::vector<Spotted> all;
+    Box b;
+    for (int i = 0; i < BUTTONS; i++)
+        if (place(ButtonId(i), b)) all.push_back({On::Button, i});
+    all.push_back({On::Clock, 0});
+    if (shaded) return all;
+    for (On on : {On::Text, On::Speed, On::Visual, On::Clip, On::Mute, On::Gain, On::Volume, On::Seek}) all.push_back({on, 0});
+    if (open(Panel::Skins))
+        for (int i = 0; i < int(skins().size()); i++) all.push_back({On::SkinChip, i});
+    if (open(Panel::Eq))
+        for (int i = 0; i < SLIDERS; i++) all.push_back({On::Fader, i});
+    return all;
+}
+
+RECT App::area_of(Spotted now) const {
+    const Skin& s = skin();
+    Box b{};
+    auto slider = [](const Slider& k) { return Box{k.x - k.half, k.y - 6, k.w + 2 * k.half, 12}; };
+    switch (now.on) {
+        case On::Button: if (!place(ButtonId(now.i), b)) return {}; break;
+        case On::Clock: b = shaded ? Box{80, 0, 80, float(BAR_H)} : clock_area(); break;
+        case On::Text: b = title_area(); break;
+        case On::Speed: b = s.speed; break;
+        case On::Visual: b = s.visual; break;
+        case On::Clip: b = s.clip; break;
+        case On::Mute: b = s.mute; break;
+        case On::Gain: b = slider(s.gain); break;
+        case On::Volume: b = slider(s.volume); break;
+        case On::Seek: b = slider(s.seek); break;
+        case On::SkinChip: if (!open(Panel::Skins)) return {}; b = chip(now.i); break;
+        case On::Fader: if (!open(Panel::Eq)) return {}; b = {eq_x(now.i) - 16, top(Panel::Eq) + 24, 32, EQ_H - 36.f}; break;
+        default: return {};
+    }
+    return {u(b.x), u(b.y), u(b.x + b.w), u(b.y + b.h)};
+}
+
+int Reader::count() { return int(app.controls().size()) + (app.open(Panel::Playlist) ? int(app.view.size()) : 0); }
+
+int Reader::focus() {
+    return app.open(Panel::Playlist) && app.selected() >= 0 ? int(app.controls().size()) + app.chosen : -1;
+}
+
+bool Reader::item(int n, AccessItem& out) {
+    auto all = app.controls();
+    const Skin& s = app.skin();
+    if (n >= int(all.size())) {  // a row of the playlist
+        int i = n - int(all.size());
+        if (!app.open(Panel::Playlist) || i >= int(app.view.size())) return false;
+        const Track& t = app.list.at(app.view[i]);
+        const bool shown = i >= app.top_row && i < app.top_row + app.room();
+        out.name = shown ? app.row_names(i, i + 1)[0] : t.label();  // looking for a twin goes through the whole list
+        out.value = clock_text(t.seconds);
+        out.role = ROLE_SYSTEM_LISTITEM;
+        out.state = STATE_SYSTEM_SELECTABLE | (i == app.chosen ? STATE_SYSTEM_SELECTED : 0);
+        if (shown) {
+            Box list = app.rows_area();
+            int tall = app.row_height(), y = app.u(list.y) + app.u(s.rows.pad) + (i - app.top_row) * tall;
+            out.area = {app.u(list.x), y, app.u(list.x + list.w), y + tall};
+        }
+        return true;
+    }
+    if (n < 0) return false;
+    Spotted now = all[n];
+    out.name = app.name_of(now);
+    out.area = app.area_of(now);
+    out.role = ROLE_SYSTEM_PUSHBUTTON;
+    auto slider = [&](const Str& value, bool usable) {
+        out.role = ROLE_SYSTEM_SLIDER;
+        out.value = value;
+        if (!usable) out.state = STATE_SYSTEM_UNAVAILABLE;
+    };
+    auto check = [&](bool on) {
+        out.role = ROLE_SYSTEM_CHECKBUTTON;
+        if (on) out.state = STATE_SYSTEM_CHECKED;
+    };
+    int gain = app.mic_unused() ? -1 : app.mic->level();
+    switch (now.on) {
+        case On::Button: {
+            ButtonId id = ButtonId(now.i);
+            int light = app.lit(id);
+            if (id == B_RECORD) out.state = light ? STATE_SYSTEM_PRESSED : 0;
+            else if (light >= 0 && id != B_PLAY && id != B_PAUSE && id != B_SAVE_CLIP) check(light == 1);
+            if (id == B_REPEAT) out.value = app.set.repeat;
+            if (id == B_EQ_PRESET) out.value = app.preset();
+            if (id == B_SORT) out.value = app.list.folder.empty() ? Str(L"in order") : app.set.sort;
+            break;
+        }
+        case On::Text: {
+            out.role = ROLE_SYSTEM_STATICTEXT;
+            out.name = app.note_shown();
+            if (out.name.empty()) {
+                Str title, info;
+                app.title_lines(title, info);
+                out.name = title + L", " + info;
+            }
+            break;
+        }
+        case On::Clock: {
+            if (app.shaded) out.role = ROLE_SYSTEM_STATICTEXT;
+            int seconds = int(app.clock_seconds()), left = app.set.remaining && app.playing ? int(app.list.at(app.current).seconds) - seconds : -1;
+            out.value = (left >= 0 ? L"-" : L"") + clock_text(left >= 0 ? left : seconds);
+            break;
+        }
+        case On::Speed: {
+            wchar_t text[16];
+            swprintf(text, 16, L"%gx", app.set.speed);
+            out.value = text;
+            break;
+        }
+        case On::Visual: out.value = app.set.visual; break;
+        case On::Clip: out.value = app.clipped ? L"lit" : L"off"; break;
+        case On::Mute:
+            check(app.mic_muted());
+            if (gain < 0) out.state |= STATE_SYSTEM_UNAVAILABLE;
+            break;
+        case On::Gain: slider(gain < 0 ? Str() : std::to_wstring(gain) + L"%", gain >= 0); break;
+        case On::Volume: slider(std::to_wstring(app.set.volume) + L"%", true); break;
+        case On::Seek: {
+            bool usable = app.playing && app.list.at(app.current).seconds > 0;
+            slider(usable ? clock_text(app.player->seconds()) + L" of " + clock_text(app.list.at(app.current).seconds) : Str(), usable);
+            break;
+        }
+        case On::SkinChip:  // not a list item: those say "Play"
+            out.role = ROLE_SYSTEM_RADIOBUTTON;
+            if (skins()[now.i].name == app.set.skin) out.state = STATE_SYSTEM_CHECKED;
+            break;
+        case On::Fader: {
+            int value = app.fader(now.i);
+            slider(now.i > BANDS ? std::to_wstring(std::abs(value)) + (value < 0 ? L" left" : value ? L" right" : L"")
+                                 : (value > 0 ? L"+" : L"") + std::to_wstring(value) + L" dB", true);
+            break;
+        }
+        default: break;
+    }
+    return true;
+}
+
+int Reader::at(POINT p) {
+    Spotted s = app.spot(p.x / app.scale, p.y / app.scale);
+    auto all = app.controls();
+    if (s.on == On::Rows) {
+        int i = app.top_row + (p.y - app.u(app.rows_area().y) - app.u(app.skin().rows.pad)) / app.row_height();
+        return i >= 0 && i < int(app.view.size()) ? int(all.size()) + i : -1;
+    }
+    if (s.on == On::Level) s.on = On::Fader;
+    for (int i = 0; i < int(all.size()); i++) {
+        RECT r = app.area_of(all[i]);
+        if (all[i].on == s.on && (all[i].i == s.i || (s.on != On::Button && s.on != On::SkinChip && s.on != On::Fader))) return i;
+        if ((s.on == On::Move || s.on == On::Nothing) && (all[i].on == On::Text || all[i].on == On::Clock) && PtInRect(&r, p)) return i;
+    }
+    return -1;
+}
+
+// Only posts: the screen reader is waiting for the call to end
+void Reader::press(int n) {
+    auto all = app.controls();
+    if (n < 0 || n >= count()) return;
+    if (n < int(all.size())) PostMessageW(app.window, WM_PRESS, WPARAM(all[n].on), all[n].i);
+    else PostMessageW(app.window, WM_PRESS, WPARAM(On::Rows), app.view[n - int(all.size())]);
+}
+
+std::vector<Str> App::row_names(int first, int last) {
+    std::vector<Str> names;
+    for (int i = first; i < last; i++) names.push_back(list.at(view[i]).label());
+    auto ending = [&](TrackId id) {
+        const Str& file = list.at(id).audio();
+        size_t dot = file.rfind(L'.');
+        return dot == Str::npos ? Str() : file.substr(dot);
+    };
+    std::vector<bool> twin(names.size());
+    for (TrackId other : list.tracks) {
+        const Str label = list.at(other).label();
+        for (size_t i = 0; i < names.size(); i++)
+            if (label == names[i] && other != view[first + int(i)] && ending(other) != ending(view[first + int(i)])) twin[i] = true;
+    }
+    for (size_t i = 0; i < names.size(); i++)
+        if (twin[i]) names[i] += ending(view[first + int(i)]);
+    return names;
 }
 
 static bool seen(const App& a, HDC dc, const Box& b, float more = 1) {  // is any of it being drawn now?
@@ -222,34 +433,30 @@ void App::draw_button(HDC dc, ButtonId id) {
              b.h < 19 && !s.flat ? 8 : s.label, Align::Center);
 }
 
-void App::draw_title(HDC dc) {
+Str App::note_shown() const {
+    if (message.empty() && recorder && mic_muted())
+        return recorder->paused() ? L"PAUSED. Mic is muted: click MUTE" : L"Microphone is muted: click MUTE";
+    return message.empty() ? notice : message;
+}
+
+void App::title_lines(Str& title, Str& info) {
     const Skin& s = skin();
-    scrolling = false;
-    Str note = message;
-    if (note.empty() && recorder && mic_muted())
-        note = recorder->paused() ? L"PAUSED. Mic is muted: click MUTE" : L"Microphone is muted: click MUTE";
-    if (!note.empty()) {  // up to two short lines, in smaller letters if that is what it takes to show all of it
-        float size = 10;
-        size_t cut;
-        for (;; size--) {
-            cut = note.size();
-            while (cut != Str::npos && cut && art.measure(note.substr(0, cut), size) > u(s.message[0].w)) cut = note.rfind(L' ', cut - 1);
-            if (cut == Str::npos || !cut) cut = note.size();
-            bool all = art.measure(note.substr(0, cut), size) <= u(s.message[0].w)
-                && (cut >= note.size() || art.measure(note.substr(cut + 1), size) <= u(s.message[1].w));
-            if (all || size <= 8) break;
-        }
-        art.text(dc, s.message[0].x, s.message[0].y, art.fit(note.substr(0, cut), size, s.message[0].w), s.amber, size);
-        if (cut < note.size())
-            art.text(dc, s.message[1].x, s.message[1].y, art.fit(note.substr(cut + 1), size, s.message[1].w), s.amber, size);
-        return;
-    }
-    Str title = L"Press R to record", info = std::to_wstring(list.tracks.size()) + L" files";
+    const bool narrow = s.info.w <= 150;
+    auto room = [&](const Str& text) { return art.measure(text, s.label) <= u(s.info.w); };
+    title = L"Press R to record", info = std::to_wstring(list.tracks.size()) + L" files";
     if (recorder) {
         Str path = recorder->path();
-        title = path.empty() ? L"Starting the microphone" : path.substr(path.find_last_of(L'\\') + 1);
-        info = recorder->paused() ? L"PAUSED" : path.empty() ? L"WAIT" : L"RECORDING";
-        if (s.info.w > 150) info = L"44.1 kHz mono   " + info;  // elsewhere there is no room
+        title = !path.empty() ? path.substr(path.find_last_of(L'\\') + 1) : taping.playing ? L"Starting to record" : L"Starting the microphone";
+        const Str source = taping.playing ? L"OTHER PROGRAMS" : L"MIC";
+        info = recorder->paused() ? L"PAUSED " + source : path.empty() ? L"WAIT " + source : narrow ? source : L"RECORDING " + source;
+        if (!narrow) {  // the real format too, as far as there is room
+            const Str rate = taping.high_rate ? L"48" : L"44.1", mono = taping.stereo || taping.playing ? L"stereo" : L"mono";
+            for (const Str& format : {rate + L" kHz " + mono + L"   ", rate + L"k " + mono + L"  "})
+                if (room(format + info)) {
+                    info = format + info;
+                    break;
+                }
+        }
     } else if (current >= 0) {
         const Track& t = list.at(current);
         title = t.label();
@@ -260,7 +467,67 @@ void App::draw_title(HDC dc) {
         if (stop_after) info += L"   then stop";
         if (!playing && resume == current && resume_at > 0) info += L"   from " + clock_text(resume_at);
         if (playing && player->paused()) info += L"   at " + exact(player->seconds());
+    } else if (set.record_playing) {
+        title = L"Press R to record other programs";
+        if (art.measure(title, s.title.size, Face::Title) > u(s.title.w)) title = L"R records other programs";
     }
+    // What must not be forgotten, most important first. It may take the place of the file's details, never of one before it
+    std::vector<std::pair<Str, Str>> warnings;  // in full, and short
+    if (!recorder && !playing && current >= 0 && set.record_playing) warnings.emplace_back(L"R: OTHER PROGRAMS", L"R: OTHERS");
+    if (!converting.empty()) warnings.emplace_back(L"Making the FLAC\u2026", L"FLAC\u2026");
+    if (sleep_shown) warnings.emplace_back(L"sleep " + std::to_wstring(sleep_shown) + L" min", L"sleep " + std::to_wstring(sleep_shown));
+    if (warnings.empty()) return;
+    auto put = [&](const Str& text) {  // behind the details, else instead of them. What is being recorded always stays
+        if (room(info + L"   " + text)) info += L"   " + text;
+        else if (!recorder && room(text)) info = text;
+        else return false;
+        return true;
+    };
+    Str full, brief;
+    for (auto& w : warnings) full += (full.empty() ? L"" : L"   ") + w.first;
+    if (put(full)) return;
+    for (auto& w : warnings) brief += (brief.empty() ? L"" : L"   ") + w.second;
+    if (put(brief)) return;
+    for (size_t last; !brief.empty() && (last = brief.rfind(L"   ")) != Str::npos;) {  // the least important go first
+        brief.resize(last);
+        if (put(brief)) return;
+    }
+}
+
+float App::wrap(const Str& note, size_t& cut, bool& all) {
+    const Skin& s = skin();
+    float size = 10;
+    for (;; size--) {
+        cut = note.size();
+        while (cut != Str::npos && cut && art.measure(note.substr(0, cut), size) > u(s.message[0].w)) cut = note.rfind(L' ', cut - 1);
+        if (cut == Str::npos || !cut) cut = note.size();
+        all = art.measure(note.substr(0, cut), size) <= u(s.message[0].w)
+            && (cut >= note.size() || art.measure(note.substr(cut + 1), size) <= u(s.message[1].w));
+        if (all || size <= 8) return size;
+    }
+}
+bool App::fits(const Str& note) {
+    size_t cut;
+    bool all;
+    wrap(note, cut, all);
+    return all;
+}
+
+void App::draw_title(HDC dc) {
+    const Skin& s = skin();
+    scrolling = false;
+    Str note = note_shown();
+    if (!note.empty()) {  // up to two short lines, in smaller letters if that is what it takes to show all of it
+        size_t cut;
+        bool all;
+        float size = wrap(note, cut, all);
+        art.text(dc, s.message[0].x, s.message[0].y, art.fit(note.substr(0, cut), size, s.message[0].w), s.amber, size);
+        if (cut < note.size())
+            art.text(dc, s.message[1].x, s.message[1].y, art.fit(note.substr(cut + 1), size, s.message[1].w), s.amber, size);
+        return;
+    }
+    Str title, info;
+    title_lines(title, info);
     if (art.measure(title, s.title.size, Face::Title) > u(s.title.w)) {
         scrolling = live();
         Str twice = title + L"  ***  ";
@@ -306,7 +573,7 @@ void App::draw_meter(HDC dc) {
         art.text(dc, b.x + b.w / 2, b.y + b.h / 2, label, on ? WHITE : color, s.flat ? flat_size : 7.5f, Align::Center);
     };
     light(s.clip, clipped, L"CLIP", RGB(0x3a, 0x12, 0x14), s.unlit_clip, 8);
-    int gain = mic->level();
+    int gain = mic_unused() ? -1 : mic->level();
     light(s.mute, mic_muted(), mic_muted() ? L"MUTE" : gain < 0 ? L"--" : std::to_wstring(gain) + L"%", RGB(0x2c, 0x2f, 0x38), WHITE, 9);
 }
 
@@ -333,8 +600,10 @@ void App::draw_main(HDC dc) {
     wchar_t clock[24];
     swprintf(clock, 24, L"%02d:%02d", value / 60, value % 60);
     if (seen(*this, dc, {0, 0, float(W), float(BAR_H)})) art.text(dc, s.name_at.x, s.name_at.y, L"WASABI", s.brand, 10, s.name_align);
-    if (shaded) return art.text(dc, 80, 11 - s.flat, (recorder ? recorder->paused() ? L"PAUSED  " : mic_muted() ? L"MUTED  " : L"REC  " : left_over >= 0 ? L"-" : L"") + Str(clock), s.strip, 11);
-    for (auto& l : s.labels) if (seen(*this, dc, {l.x, l.y - 6, 32, 12})) art.text(dc, l.x, l.y, l.text, s.text, s.label);
+    if (shaded) return art.text(dc, 80, 11 - s.flat, Str(notice.empty() ? L"" : L"SEE \u25b4  ") + (recorder ? recorder->paused() ? L"PAUSED  " : mic_muted() ? L"MUTED  " : L"REC  " : sleeper.end && notice.empty() ? L"SLEEP  " : L"") + (!recorder && left_over >= 0 ? L"-" : L"") + clock, s.strip, 11);
+    const bool others = recorder ? taping.playing : set.record_playing;  // the meter then shows what goes in from them
+    for (auto& l : s.labels)
+        if (seen(*this, dc, {l.x, l.y - 6, 32, 12})) art.text(dc, l.x, l.y, others && &l == s.labels ? L"IN" : l.text, s.text, s.label);
     Str digits = clock;
     while (int(digits.size()) < s.digits.places + 3) digits = L" " + digits;
     float x = s.digits.x, k = s.digits.k * (int(digits.size()) > s.digits.places + 3 ? 0.8f : 1);
@@ -357,7 +626,7 @@ void App::draw_main(HDC dc) {
         art.fill(dc, s.volume, set.volume / 100.f, GREEN);
         art.knob(dc, s.volume, set.volume / 100.f, GREEN, false);
     }
-    if (mic->level() >= 0 && seen_slider(*this, dc, s.gain)) {
+    if (!mic_unused() && mic->level() >= 0 && seen_slider(*this, dc, s.gain)) {
         art.fill(dc, s.gain, mic->level() / 100.f, s.amber);
         art.knob(dc, s.gain, mic->level() / 100.f, s.amber, false);
     }
@@ -419,7 +688,9 @@ void App::draw_rows(HDC dc) {
     int tall = row_height(), first = r.top + u(pad);  // whole pixels, so that all rows are spaced alike
     float numbers = area.x + pad + art.measure(L"000. ", size, Face::Row) / scale, right = area.x + area.w - pad - 2;
     float gap = art.measure(L" ", size, Face::Row) / scale;
-    for (int i = top_row; i < std::min(int(view.size()), top_row + room() + s.flat); i++) {
+    const int last = std::min(int(view.size()), top_row + room() + s.flat);
+    const auto names = row_names(top_row, std::max(top_row, last));
+    for (int i = top_row; i < last; i++) {
         TrackId id = view[i];
         const Track& t = list.at(id);
         float line = (first + (i - top_row) * tall) / scale, middle = (first + (i - top_row) * tall + tall / 2) / scale;
@@ -432,7 +703,7 @@ void App::draw_rows(HDC dc) {
         if (queued != list.queue.end()) length = L"[" + std::to_wstring(queued - list.queue.begin() + 1) + L"]  " + length;
         float room_for_name = right - numbers - art.measure(length + L"  ", size, Face::Row) / scale;
         art.text(dc, numbers - gap, middle, std::to_wstring(number) + L".", color, size, Align::Right, Face::Row);
-        art.text(dc, numbers, middle, art.fit(t.label(), size, room_for_name, Face::Row), color, size, Align::Left, Face::Row);
+        art.text(dc, numbers, middle, art.fit(names[i - top_row], size, room_for_name, Face::Row), color, size, Align::Left, Face::Row);
         art.text(dc, right, middle, length, color, size, Align::Right, Face::Row);
     }
     if (drop_row >= 0) art.rect(dc, {area.x + pad / 2, (first + (drop_row - top_row) * tall) / scale - 1, area.w - pad, 2}, s.amber);
