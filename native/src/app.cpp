@@ -516,14 +516,15 @@ std::vector<TrackId> App::picks() const {
     return out;
 }
 
-void App::remember() { undone = {list.tracks, list.folder, list.file, set.list_file, set.own_list, true}; }
+void App::remember() { undone = {list.tracks, list.folder, list.file, set.list_file, set.own_list, true, away, set.folder, queue_waiting}; }
 void App::undo() {
     if (!undone.there) return say(L"Nothing to undo");
-    Kept now{list.tracks, list.folder, list.file, set.list_file, set.own_list, true};
+    Kept now{list.tracks, list.folder, list.file, set.list_file, set.own_list, true, away, set.folder, queue_waiting};
     list.tracks = undone.tracks, list.folder = undone.folder, list.file = undone.file;
     set.list_file = undone.list_file, set.own_list = undone.own;
+    away = undone.away, set.folder = undone.saved, queue_waiting = undone.waiting;
     undone = std::move(now);  // again: back
-    if (!list.folder.empty()) set.folder = same(list.folder, out) ? L"" : list.folder;
+    if (!list.folder.empty() && !away) set.folder = same(list.folder, out) ? L"" : list.folder;
     list.arrange();
     after_list();
     say(L"Undone. Ctrl+Z again: redo");
@@ -598,7 +599,7 @@ void App::after_list(TrackId id) {
     if (set.own_list) keep_lists();
 }
 void App::edited() {
-    if (list.folder.empty()) set.own_list = true, away = false;
+    if (list.folder.empty()) set.own_list = true, away = false, queue_waiting.clear();
 }
 void App::keep_lists() {
     Str error, queued = data + L"\\queue.m3u8";
@@ -662,9 +663,9 @@ bool App::requeue(const std::vector<Str>& paths, const Str& also) {
     return added;
 }
 
-void App::open_folder(const Str& folder) {
+// False, with nothing changed, when it cannot be listed. The recordings folder may not be there yet.
+bool App::open_folder(const Str& folder) {
     Str error;
-    if (!list.tracks.empty() && !same(folder, list.folder)) remember();  // Ctrl+Z also brings back the list this one replaces
     bool again = same(folder, list.folder);
     std::vector<Str> queued;  // read again: a changed sheet that there is no time for must not lose its queued tracks
     if (again) {
@@ -672,21 +673,24 @@ void App::open_folder(const Str& folder) {
         queued.insert(queued.end(), queue_waiting.begin(), queue_waiting.end());
     }
     Playlist fresh = list;
-    if (!fresh.load(folder, error)) {  // read again and not there: keep what is listed and queued
-        if (again && !list.tracks.empty()) return say(L"Cannot open the folder: " + error);
-        if (!same(folder, out)) say(L"Cannot open the folder: " + error);
-    }
+    if (!fresh.load(folder, error) && (!same(folder, out) || (again && !list.tracks.empty())))
+        return say(L"Cannot open the folder: " + error), false;
+    if (!list.tracks.empty() && !again) remember();  // Ctrl+Z also brings back the list this one replaces
+    // The folder that was away at the start, opened now: its queue comes back
+    const bool back = away && !set.own_list && set.list_file.empty() && !set.folder.empty() && same(folder, set.folder);
     list = std::move(fresh);
-    if (!away || !again) {
-        if (away) queue_waiting.clear();
+    if (!away || !again || back) {
+        if (back && !again) queued = queue_waiting;
+        if (away && !back) queue_waiting.clear();
         away = false;
         set.folder = same(folder, out) ? L"" : folder;
         set.list_file.clear();
         set.own_list = false;
-        if (again) requeue(queued, L"");
+        if (again || back) requeue(queued, L"");
     }
     after_list();
     if (list.sheets_left) say(L"Some cue sheets were not read");
+    return true;
 }
 
 std::vector<TrackId> App::of_sheet(const Str& cue) {
@@ -714,11 +718,14 @@ bool App::open_list(const Str& path) {
     if (!fresh.load_m3u(path, error)) return say(L"Cannot open the playlist: " + error), false;
     if (fresh.tracks.empty()) return say(L"No music in there"), false;
     remember();
+    const bool back = away && same(fresh.file, set.list_file);  // the playlist that was away at the start
+    const std::vector<Str> queued = queue_waiting;
     list = std::move(fresh);
     if (away) queue_waiting.clear();
     away = false;
     set.list_file = list.file;
     set.own_list = false;
+    if (back) requeue(queued, L"");
     return true;
 }
 // Files from Explorer, dropped or on the command line. One file: its folder, so that Next works.
@@ -728,8 +735,9 @@ void App::open_files(std::vector<Str> paths) {
     TrackId first = -1;
     if (is_list(paths[0])) {
         if (!open_list(paths[0])) return;
-    } else if (paths.size() == 1 && is_folder(paths[0])) open_folder(paths[0]);
-    else if (paths.size() == 1 && !is_cue(paths[0])) {
+    } else if (paths.size() == 1 && is_folder(paths[0])) {
+        if (!open_folder(paths[0])) return;
+    } else if (paths.size() == 1 && !is_cue(paths[0])) {
         if (!is_audio(paths[0])) return say(L"Cannot play this kind of file");
         if (GetFileAttributesW(paths[0].c_str()) == INVALID_FILE_ATTRIBUTES) return say(L"Cannot find that file");
         auto look_up = [&] {
@@ -743,7 +751,10 @@ void App::open_files(std::vector<Str> paths) {
             }
         };
         look_up();
-        if (first < 0 && !same(list.folder, folder_of(paths[0]))) open_folder(folder_of(paths[0])), look_up();
+        if (first < 0 && !same(list.folder, folder_of(paths[0]))) {
+            if (!open_folder(folder_of(paths[0]))) return;
+            look_up();
+        }
         if (first < 0) first = list.add(paths[0]), edited();
     } else {  // a cue sheet, or several files: a list of their own
         Playlist fresh = list;  // put together aside: if nothing in there can be used, nothing changes
@@ -1291,9 +1302,10 @@ void App::list_menu() {
             if (!list.save_m3u(path, error)) return say(L"Not saved: " + error);
             set.list_file = list.file;
             set.own_list = false;
+            away = false;
             after_list();
             return say(L"Saved " + file_name(path));
-        case 3: return open_folder(out);
+        case 3: return void(open_folder(out));
         case 4: return key('Q', false);
         case 5: list.queue.clear(); queue_waiting.clear(); plan_next(); return dirty_all();
     }
@@ -1569,10 +1581,10 @@ void App::run(ButtonId id) {
             Str folder = pick(window, true, false, list.folder.empty() ? out : list.folder);
             if (folder.empty()) return;
             SetWindowTextW(find_box, L"");
-            return open_folder(folder);
+            return void(open_folder(folder));
         }
         case B_REFRESH: {
-            if (!list.folder.empty()) return open_folder(list.folder);
+            if (!list.folder.empty()) return void(open_folder(list.folder));
             Str error;
             if (!list.file.empty() && !set.own_list && !list.load_m3u(Str(list.file), error)) return say(L"Cannot open the playlist: " + error);
             return after_list();
@@ -2070,7 +2082,7 @@ bool App::start(HINSTANCE module) {
     } else {
         const bool here = !folder.empty() && is_folder(folder);
         gone = own || !list_file.empty() || (!folder.empty() && !here);
-        open_folder(here ? folder : out);
+        if (!open_folder(here ? folder : out) && here) gone = true, open_folder(out);  // there, but not to be listed
         if (!gone && requeue(queued, set.last_file)) after_list();
     }
     if (gone) {  // show something else, but leave what is saved as it is

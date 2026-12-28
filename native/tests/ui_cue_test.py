@@ -3,8 +3,11 @@
 As ui_test.py, whose helpers it uses: volume 0, no global hotkeys, no microphone, a hidden desktop. Delete is never
 pressed. Titles are read from the window title and from the playlists Wasabi writes.
 """
+import ctypes
 import os
 import shutil
+import struct
+import subprocess
 import sys
 import time
 import unittest
@@ -85,6 +88,44 @@ class Tests(WindowTest):
 
     def data(self, name):
         return os.path.join(self.box.data, name)
+
+    def hand_over(self, app, path):
+        """As a second copy of Wasabi passes a file from Explorer to the one that is open."""
+        text = struct.pack("<I", 1) + (path + "\0").encode("utf-16-le")
+
+        class Message(ctypes.Structure):
+            _fields_ = [("kind", ctypes.c_size_t), ("size", ctypes.c_uint32), ("at", ctypes.c_void_p)]
+
+        held = ctypes.create_string_buffer(text, len(text))
+        message = Message(0x31465257, len(text), ctypes.addressof(held))
+        app.send(0x4A, 0, ctypes.addressof(message))  # WM_COPYDATA
+
+    def undo(self, app):
+        """Ctrl+Z. This thread and Wasabi's are both on the hidden desktop, so it can hold Ctrl down for that one."""
+        theirs = drive.user32.GetWindowThreadProcessId(app.window, None)
+        ours = ctypes.windll.kernel32.GetCurrentThreadId()
+        keys = (ctypes.c_ubyte * 256)()
+        self.assertTrue(drive.user32.AttachThreadInput(ours, theirs, True))
+        try:
+            keys[0x11] = 0x80  # VK_CONTROL
+            drive.user32.SetKeyboardState(keys)
+            app.key("Z")
+        finally:
+            drive.user32.SetKeyboardState((ctypes.c_ubyte * 256)())
+            drive.user32.AttachThreadInput(ours, theirs, False)
+
+    def deny_reading(self, path):
+        """Takes away one's own right to read or list this, in the test's temp folder, until the test ends."""
+        self.assertTrue(os.path.abspath(path).startswith(self.box.root + os.sep))
+        user = os.environ["USERNAME"]
+
+        def icacls(*change):
+            subprocess.run(["icacls", path, *change], check=True, capture_output=True)
+
+        icacls("/deny", f"{user}:(RD)")
+        allow = lambda: icacls("/remove:d", user)
+        self.addCleanup(allow)
+        return allow
 
     def test_01_opening_a_sheet_lists_its_tracks_and_plays_the_first(self):
         cue = self.album(starts=STARTS)
@@ -443,6 +484,17 @@ class Tests(WindowTest):
         app = self.open()  # back again: as it was
         app.close()
         self.assertEqual(listed(self.data("queue.m3u8")), ["b.wav", "a.wav"])
+        for given, opened in (({}, folder), ({"list_file": mine}, mine)):  # back while Wasabi runs, and opened
+            write_list(self.data("queue.m3u8"), files[1], files[0])
+            self.box.write_settings(folder=folder, last_file=files[0], last_at=3000, **given)
+            os.rename(folder, folder + " away")
+            app = self.open()
+            app.wait(lambda: os.rename(folder + " away", folder) or True, "the folder to be let go of")
+            self.hand_over(app, opened)
+            self.title_is(app, "a - Wasabi")
+            app.close()
+            self.assertTrue(os.path.exists(self.data("queue.m3u8")), f"the kept queue was lost on opening {opened}")
+            self.assertEqual(listed(self.data("queue.m3u8")), ["b.wav", "a.wav"])
 
     def test_22_an_own_list_that_cannot_be_read_is_not_written_over(self):
         tone(self.box.path("a.wav"), 1)
@@ -453,6 +505,78 @@ class Tests(WindowTest):
         app.close()
         self.assertTrue(self.box.read_json()["own_list"], "the list of one's own was given up")
         self.assertTrue(os.path.exists(self.data("queue.m3u8")), "the queue was lost")
+        os.rmdir(self.data("list.m3u8"))
+        write_list(self.data("list.m3u8"), self.box.path("a.wav"))
+        before = contents(self.data("list.m3u8"))
+        allow = self.deny_reading(self.data("list.m3u8"))  # unreadable, but it can be written over
+        app = self.open()
+        app.close()
+        allow()
+        self.assertEqual(contents(self.data("list.m3u8")), before, "the list of one's own was written over")
+
+    def test_23_a_folder_that_cannot_be_listed_changes_nothing(self):
+        tone(self.box.path("a.wav"), 30)
+        locked = self.box.path("locked")
+        os.mkdir(locked)
+        tone(os.path.join(locked, "c.wav"), 1)
+        self.deny_reading(locked)
+        write_list(self.data("queue.m3u8"), self.box.path("a.wav"))
+        self.box.write_settings()
+        app = self.open()
+        self.hand_over(app, locked)
+        time.sleep(1.5)  # files handed over are opened 0.3 s later, and nothing is meant to show
+        self.assertEqual(app.title(), "Wasabi", "it played a row of the list that was there")
+        app.close()
+        self.assertEqual(self.box.read_json()["folder"], self.box.music)
+        self.assertEqual(listed(self.data("queue.m3u8")), ["a.wav"])
+        write_list(self.data("queue.m3u8"), os.path.join(locked, "c.wav"))
+        self.box.write_settings(folder=locked)
+        app = self.open()
+        app.close()
+        self.assertEqual(self.box.read_json()["folder"], locked, "the saved folder was given up")
+        self.assertTrue(os.path.exists(self.data("queue.m3u8")), "the queue was lost")
+        self.assertEqual(listed(self.data("queue.m3u8")), ["c.wav"])
+
+    def test_24_undo_after_a_start_with_the_folder_away_still_keeps_it(self):
+        folder, _ = self.folder_with_queue()
+        os.rename(folder, folder + " away")
+        shown = [os.path.join(self.box.recordings, name) for name in ("x.wav", "y.wav")]
+        for name in shown:
+            tone(name, 1)
+        app = self.open()
+        row = round(197 * app.scale) << 16 | round(60 * app.scale)  # the first row of the playlist
+        below = round(250 * app.scale) << 16 | round(60 * app.scale)
+        app.send(drive.WM_LBUTTONDOWN, 1, row)  # dragged below the second: now a list of one's own
+        app.send(0x200, 1, below)  # WM_MOUSEMOVE
+        app.send(drive.WM_LBUTTONUP, 0, below)
+        app.wait(lambda: listed(self.data("list.m3u8")), "the row to have been moved")
+        self.undo(app)
+        app.close()
+        for name in shown:  # made by this test, not recorded
+            os.remove(name)
+        saved = self.box.read_json()
+        self.assertEqual((saved["folder"], saved["own_list"]), (folder, False), "the saved folder was forgotten")
+        self.assertTrue(os.path.exists(self.data("queue.m3u8")), "the queue was lost")
+        self.assertEqual(listed(self.data("queue.m3u8")), ["b.wav", "a.wav"])
+
+    def test_25_undo_does_not_write_over_an_own_list_that_could_not_be_read(self):
+        for name in ("a.wav", "b.wav"):
+            tone(self.box.path(name), 1)
+        other = self.box.path("other")
+        os.mkdir(other)
+        tone(os.path.join(other, "c.wav"), 30)
+        write_list(self.data("list.m3u8"), self.box.path("b.wav"))
+        before = contents(self.data("list.m3u8"))
+        allow = self.deny_reading(self.data("list.m3u8"))  # it can still be written over
+        self.box.write_settings(own_list=True)
+        app = self.open()
+        self.hand_over(app, other)
+        self.title_is(app, "c - Wasabi")
+        self.undo(app)
+        app.close()
+        allow()
+        self.assertEqual(contents(self.data("list.m3u8")), before, "the list of one's own was written over")
+        self.assertTrue(self.box.read_json()["own_list"], "the list of one's own was given up")
 
 
 def main():

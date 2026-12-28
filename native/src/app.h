@@ -91,7 +91,8 @@ struct App {
     int anchor = -1;                     // where a range with Shift starts
     int drop_row = -1;                   // rows are being dragged to before this one
     bool pick_one = false;               // the click was on one of several: pick only it, unless it becomes a drag
-    struct Kept { std::vector<TrackId> tracks; Str folder, file, list_file; bool own = false, there = false; } undone;
+    struct Kept { std::vector<TrackId> tracks; Str folder, file, list_file; bool own = false, there = false;
+                  bool away = false; Str saved; std::vector<Str> waiting; } undone;  // saved: set.folder
     HWND find_box{}, edit{};
     HBRUSH edit_brush{};
     int edit_what = 0;  // a TrackId when renaming, -1 - fader, or EDIT_...
@@ -180,7 +181,7 @@ struct App {
     void save_preset(const Str& name, bool remove);
 
     bool open_list(const Str&);
-    void open_folder(const Str&);
+    bool open_folder(const Str&);
     void open_files(std::vector<Str>);
     void list_menu();
     void sort_list(int how);
