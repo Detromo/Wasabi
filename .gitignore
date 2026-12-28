@@ -1,0 +1,8 @@
+# Wasabi is also published on its own, so its folder has its own list
+.env
+__pycache__/
+*.pyc
+*.log
+*.wav
+native/build/
+native/Wasabi.exe
