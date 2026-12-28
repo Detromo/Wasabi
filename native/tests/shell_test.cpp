@@ -1,4 +1,4 @@
-// run.ps1: slow links shell
+// run.ps1: slow links shell commands
 // "Open with" and "Add to Wasabi": what register_files writes and unregister_files removes. Usage as the other tests.
 // Everything goes into a new key under HKCU\Software that only this run uses, and is removed at the end. The real
 // registration (no root) is never called.

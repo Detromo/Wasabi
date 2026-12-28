@@ -136,6 +136,7 @@ std::vector<Str> dropped_files(void* drop) {
 
 // The message is the number of paths (32 bits), then each path with a closing zero.
 constexpr ULONG_PTR FILES_MAGIC = 0x31465257;  // "WRF1"
+constexpr ULONG_PTR COMMANDS_MAGIC = 0x31435257;  // "WRC1"; the message is pack_commands' bytes
 constexpr size_t MAX_PATH_CHARS = 32767, MAX_MESSAGE = 4 << 20;
 
 static bool good_path(const wchar_t* path, size_t length) {
@@ -153,6 +154,23 @@ bool first_instance(const wchar_t* name) {
     return false;
 }
 
+// foreground: let the first copy come to the front
+static bool hand_over(const wchar_t* window_class, COPYDATASTRUCT& data, bool foreground) {
+    // The first copy may still be starting, or closing.
+    for (ULONGLONG end = GetTickCount64() + 3000; GetTickCount64() < end; Sleep(30)) {
+        HWND window = FindWindowW(window_class, nullptr);
+        if (!window) continue;
+        DWORD process = 0;
+        GetWindowThreadProcessId(window, &process);
+        if (foreground) AllowSetForegroundWindow(process);
+        DWORD_PTR answer = 0;
+        if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &answer))
+            return answer != 0;
+        if (IsWindow(window)) return false;  // it hangs; sending again could do it twice
+    }
+    return false;
+}
+
 bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, bool add) {
     size_t chars = 2;
     for (auto& path : paths) {
@@ -166,20 +184,22 @@ bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, b
     memcpy(text.data(), &count, 4);
     for (auto& path : paths) text.append(path.c_str(), path.size() + 1);
     COPYDATASTRUCT data{ULONG_PTR(FILES_MAGIC) + add, DWORD(text.size() * 2), text.data()};
+    return hand_over(window_class, data, !add);
+}
 
-    // The first copy may still be starting, or closing.
-    for (ULONGLONG end = GetTickCount64() + 3000; GetTickCount64() < end; Sleep(30)) {
-        HWND window = FindWindowW(window_class, nullptr);
-        if (!window) continue;
-        DWORD process = 0;
-        GetWindowThreadProcessId(window, &process);
-        if (!add) AllowSetForegroundWindow(process);
-        DWORD_PTR answer = 0;
-        if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &answer))
-            return answer != 0;
-        if (IsWindow(window)) return false;  // it hangs; sending again could open the files twice
-    }
-    return false;
+bool send_commands(const wchar_t* window_class, const Commands& commands) {
+    std::string bytes = pack_commands(commands);
+    if (bytes.empty()) return false;
+    bool show = false;
+    for (auto& command : commands) show |= command.verb == Verb::Show;
+    COPYDATASTRUCT data{COMMANDS_MAGIC, DWORD(bytes.size()), bytes.data()};
+    return hand_over(window_class, data, show);
+}
+
+bool received_commands(long long lparam, Commands& commands) {
+    commands.clear();
+    auto data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    return data && data->dwData == COMMANDS_MAGIC && unpack_commands(data->lpData, data->cbData, commands);
 }
 
 bool received_files(long long lparam, std::vector<Str>& paths, bool* add) {
@@ -213,20 +233,26 @@ template <class Call> static Str sized(Call call) {
     return text;
 }
 
-std::vector<Str> command_line_files() {
-    std::vector<Str> paths;
+std::vector<Str> command_line_words() {
     int count = 0;
     wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
-    for (int i = 1; words && i < count; i++) {
-        if (!words[i][0] || !wcsncmp(words[i], L"--", 2)) continue;  // an option
-        Str path = sized([&](wchar_t* to, DWORD size) { return GetFullPathNameW(words[i], size, to, nullptr); });
+    std::vector<Str> all;
+    if (words && count > 1) all.assign(words + 1, words + count);
+    LocalFree(words);
+    return all;
+}
+
+std::vector<Str> command_line_files() {
+    std::vector<Str> paths;
+    for (const Str& word : command_line_words()) {
+        if (word.empty() || !word.compare(0, 2, L"--")) continue;  // an option
+        Str path = sized([&](wchar_t* to, DWORD size) { return GetFullPathNameW(word.c_str(), size, to, nullptr); });
         if (path.find(L'~') != Str::npos) {  // Explorer may shorten very long paths to MUSIC~1.MP3
             Str whole = sized([&](wchar_t* to, DWORD size) { return GetLongPathNameW(path.c_str(), to, size); });
             if (!whole.empty()) path = std::move(whole);
         }
         if (!path.empty()) paths.push_back(std::move(path));
     }
-    LocalFree(words);
     return paths;
 }
 

@@ -1,10 +1,10 @@
 // Everything that talks to Windows around the window: hotkeys, dropped files, single instance, microphone level,
 // file associations. No threads that poll; idle cost is zero.
 #pragma once
+#include "commands.h"
 #include <string>
 #include <vector>
 
-using Str = std::wstring;
 constexpr unsigned WM_MIC_LEVEL = 0x8002;  // WM_APP + 2: MicLevel has news
 
 // WM_HOTKEY arrives in the window with these ids.
@@ -31,6 +31,11 @@ bool first_instance(const wchar_t* name);               // keeps a mutex until t
 bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, bool add = false);  // absolute; empty: just show it. add: to the list, without playing
 bool received_files(long long lparam, std::vector<Str>& paths, bool* add = nullptr);  // for WM_COPYDATA; false if it is not ours or damaged
 std::vector<Str> command_line_files();                  // absolute paths
+std::vector<Str> command_line_words();                  // all but the program's name, as given: for parse_commands
+// The options of commands.h, the same way. false: no answer, or an older copy that does not know them.
+// No answer in time is not a refusal: a copy that was busy may still carry the command out later.
+bool send_commands(const wchar_t* window_class, const Commands&);
+bool received_commands(long long lparam, Commands&);    // for WM_COPYDATA; false if it is not ours or damaged
 
 struct MicTarget {
     Str mic;             // a name, or empty for the Windows default
