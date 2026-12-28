@@ -17,11 +17,17 @@ enum AudioEvent {
     AUDIO_WAVE,      // the waveform has news
 };
 
+struct Piece {  // a part of a file that is played as if it were a file, such as a cue track
+    long long first = 0, last = -1;  // frames at RATE; last -1: to the end
+    Str name;                        // stem for clips; empty: the file's own
+};
+
 // Any supported file as 16-bit or float frames at RATE. wav/aiff/mp3/flac/ogg: miniaudio; m4a/aac/wma: Media Foundation,
 // loaded only when such a file is opened.
 class Decoder {
 public:
     static std::unique_ptr<Decoder> open(const Str& path, int channels, int rate = RATE);  // null if unreadable
+    static std::unique_ptr<Decoder> open_piece(const Str& path, int channels, const Piece&);  // frame 0 is its first
     virtual ~Decoder() = default;                                    // closes the file at once
     virtual int read(float* out, int frames) = 0;                    // fewer than asked: end of file
     virtual bool seek(long long frame) = 0;                          // sample-accurate
@@ -36,11 +42,13 @@ struct Sound {  // everything that can change while playing; copied in, so no lo
     int bands[10] = {};          // dB; all 0 when the equalizer is off
     int preamp = 0, balance = 0; // dB; -100..100
     bool fade = false;           // pause and stop fade out over 0.2 s
+    bool leveller = false;
 };
 struct Source {
     int token = 0;               // the caller's name for this playback, comes back in events
     Str path;
     float gain = 0;              // ReplayGain dB for this track, already limited by its peak; 0: none
+    Piece piece{};               // the part of the file to play; positions and loops are counted in it
 };
 
 class Player {  // one playback thread for the whole program; asleep when nothing plays
@@ -63,9 +71,14 @@ private:
     std::unique_ptr<Impl> me;
 };
 
+struct RecordOptions {                                 // has no effect yet
+    bool stereo = false, high_rate = false, playing = false;  // high_rate: 48 kHz; playing: what is heard, not the mic
+    Str output;                                        // the speaker to take that from; empty: Windows default
+};
+
 class Recorder {  // microphone to a new dated WAV, header always valid, synced every 5 s
 public:
-    Recorder(void* window, const Str& folder, const Str& mic);
+    Recorder(void* window, const Str& folder, const Str& mic, const RecordOptions& = {});
     ~Recorder();                     // stops
     Str stop();                      // path, or empty if nothing was recorded
     void pause(bool);
@@ -84,11 +97,12 @@ std::vector<Str> speakers();
 
 // Copy start..end (end < 0: to the end) to a new "<name> clip.wav" beside the source, or with remove everything else
 // to "<name> cut.wav". boost: as loud as possible. Returns the path, or empty and an error. Blocking; call on a thread.
-Str save_clip(const Str& source, double start, double end, bool remove, bool boost, Str& error);
+// With a piece, start, end and what is left are within it, and its name takes the place of the file's.
+Str save_clip(const Str& source, double start, double end, bool remove, bool boost, Str& error, const Piece& = {});
 
 class Wave {  // shape of a file, read in the background
 public:
-    Wave(void* window, const Str& path);
+    Wave(void* window, const Str& path, const Piece& = {});  // of a piece: times count from its start
     ~Wave();                         // lets go of the file at once
     bool busy() const, failed() const;
     double seconds() const;          // so far

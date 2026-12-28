@@ -14,15 +14,21 @@ struct Tags {  // texts are empty, number 0 and gain/peak NaN when missing
     Str title, artist, album;
     int number = 0;
     float gain = NAN, peak = NAN;  // ReplayGain in dB (track, else album), linear peak
+    float album_gain = NAN, album_peak = NAN;
 };
 Tags read_tags(const Str& path);  // never throws; reads little; leaves no file open
 
 struct Track {
+    // path stays the identity. For a cue track it is "C:\M\album.cue|05", which no real file can be called
     Str path;
+    Str file;               // cue track: the sound file it is part of; empty: path itself
+    int from = 0, to = -1;  // cue track: 1/75 s; to -1: end of the file
     int64_t modified = 0;  // FILETIME
     double seconds = UNKNOWN;
     bool scanned = false;  // seconds and tags were read
     Tags tags;
+    bool piece() const { return path.find(L'|') != Str::npos; }
+    const Str& audio() const { return piece() ? file : path; }  // use this for every file access
     Str name() const;   // file name with extension
     Str stem() const;   // without
     Str label() const;  // "Artist - Title", or the title, or the stem
@@ -56,6 +62,8 @@ struct Settings {  // never rename the file or a name, existing settings must ke
     bool fade = true;             // pause and stop fade out
     bool remaining = false, subfolders = true, reverse = false;  // clock counts down; folders are read with what is inside them; sort order
     Str presets;                  // own equalizer settings: "Name=1,2,...;" with ten bands and the preamp
+    bool album_gain = false, leveller = false;  // ReplayGain by album; even out quiet and loud parts
+    bool record_flac = false, record_stereo = false, record_48k = false, record_playing = false;
 
     void load(const Str& file);  // missing, damaged or out of range: default. Never throws
     bool save(const Str& file) const;  // through a temporary file, so it is never half written
@@ -85,6 +93,7 @@ public:
     std::vector<TrackId> tracks;     // in the order shown
     std::vector<TrackId> queue;      // played before anything else, then dropped
     Track& at(TrackId id);
+    bool resolve(TrackId id);   // cue track whose sheet was not read yet: read it. false: cannot
     bool load(const Str& folder, Str& error);       // unchanged files keep id, length and tags
     bool load_m3u(const Str& file, Str& error);     // .m3u/.m3u8: UTF-8 or ANSI, relative paths, #EXTINF, no http
     bool save_m3u(const Str& file, Str& error);     // UTF-8, relative paths where possible; then becomes the open file

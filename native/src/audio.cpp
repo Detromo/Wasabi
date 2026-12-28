@@ -1,5 +1,6 @@
 // Order: small helpers, file readers, sound processing, player, recorder, clips, waveform, spectrum.
 #include "audio_private.h"
+#include "level.h"
 #include <windows.h>
 #include <emmintrin.h>
 #include <fcntl.h>
@@ -75,6 +76,9 @@ struct Shared {
 
 short to_short(float x) { return short(lrintf(std::clamp(x, -1.f, 32767 / 32768.f) * 32768)); }
 
+// A read that failed looks like the end of the file to the decoders. The file remembers that it happened.
+void check_read(FILE* file, bool& broken) { if (ferror(file)) broken = true; }
+
 // ---------------------------------------------------------------- file readers
 
 struct Wav : Raw {
@@ -89,6 +93,7 @@ struct Wav : Raw {
     }
     int read(float* out, int frames) override {
         int n = wav_read(wav, out, frames);
+        check_read(file, broken);
         if (floats)  // a damaged file can hold anything, and one bad number would stay in the equalizer for ever
             for (int i = 0; i < n * channels; i++) out[i] = out[i] == out[i] ? std::clamp(out[i], -8.f, 8.f) : 0;
         return n;
@@ -107,10 +112,16 @@ struct Flac : Raw {
         if (flac) flac_close(flac);
         fclose(file);
     }
-    int read(float* out, int frames) override { return ended ? 0 : flac_read(flac, out, frames); }
+    int read(float* out, int frames) override {
+        int n = ended ? 0 : flac_read(flac, out, frames);
+        check_read(file, broken);
+        return n;
+    }
     bool seek(long long frame) override {
         ended = size >= 0 && frame >= size;
-        return ended || flac_seek(flac, frame);
+        bool ok = ended || flac_seek(flac, frame);
+        check_read(file, broken);
+        return ok;
     }
     long long length() override { return size; }
 };
@@ -162,9 +173,10 @@ bool good_comments(FILE* f) {
 }
 
 struct Ogg : Raw {
+    FILE* file;  // closed by ogg
     stb_vorbis* ogg;
     bool ended = false;
-    explicit Ogg(FILE* f) {
+    explicit Ogg(FILE* f) : file(f) {
         int error = 0;
         ogg = nullptr;
         if (!good_comments(f)) {
@@ -178,12 +190,16 @@ struct Ogg : Raw {
     }
     ~Ogg() override { if (ogg) stb_vorbis_close(ogg); }
     int read(float* out, int frames) override {
-        return ended ? 0 : stb_vorbis_get_samples_float_interleaved(ogg, channels, out, frames * channels);
+        int n = ended ? 0 : stb_vorbis_get_samples_float_interleaved(ogg, channels, out, frames * channels);
+        check_read(file, broken);
+        return n;
     }
     bool seek(long long frame) override {
         long long all = length();
         ended = all > 0 && frame >= all;
-        return ended || (frame ? stb_vorbis_seek(ogg, unsigned(frame)) : stb_vorbis_seek_start(ogg));
+        bool ok = ended || (frame ? stb_vorbis_seek(ogg, unsigned(frame)) : stb_vorbis_seek_start(ogg));
+        check_read(file, broken);
+        return ok;
     }
     long long length() override { return stb_vorbis_stream_length_in_samples(ogg); }
 };
@@ -240,6 +256,7 @@ struct Mp3 : Raw {
         if (at < 0 || at + n > end) return nullptr;
         if (at < bytes_at || at + n > bytes_at + have) {
             have = _fseeki64(file, at, SEEK_SET) ? 0 : int(fread(bytes, 1, sizeof bytes, file));
+            check_read(file, broken);
             bytes_at = at;
             if (have < n) return nullptr;
         }
@@ -782,6 +799,25 @@ class Engine {
     size_t ready_at = 0;
     double ready_place = 0, ready_rate = 1;
     float gain = 1, shown[SHOWN]{};
+    Leveller leveller;
+    bool levelled = false;  // it was on for the last block
+
+    void level(float* data, int n) {  // switched on or off, it fades in or out over one block, so nothing clicks
+        const bool on = chain.target.leveller;
+        if (on == levelled) {
+            if (on) leveller.process(data, n);
+            return;
+        }
+        float other[BLOCK * 2];
+        memcpy(other, data, size_t(n) * 8);
+        if (on) leveller.reset();
+        leveller.process(other, n);
+        for (int i = 0; i < n * 2; i++) {
+            float share = float(i / 2) / float(n);
+            data[i] += (other[i] - data[i]) * (on ? share : 1 - share);
+        }
+        levelled = on;
+    }
     int fade = 0, fade_whole = FADE;
 
     void mark(long long at, double place, double rate) {
@@ -884,6 +920,8 @@ public:
         ready.clear(), ready_at = 0;
         stretch.on = false;
         chain.reset();
+        leveller.reset();
+        levelled = chain.target.leveller;
         gain = gain_of(now.source);
         fade = frame ? FADE : 0, fade_whole = FADE;
         ended = !ok;
@@ -902,6 +940,7 @@ public:
             int n = produce(out + done * 2, std::min(want - done, BLOCK));
             if (!n) break;
             float* p = out + done * 2;
+            level(p, n);
             for (int i = 0; i < n && fade > 0; i++, fade--)
                 p[i * 2] *= 1 - float(fade) / float(fade_whole), p[i * 2 + 1] *= 1 - float(fade) / float(fade_whole);
             chain.process(p, n, shown, unsigned(made), SHOWN - 1);
@@ -1130,11 +1169,12 @@ struct Speaker final : Shared {
 // A file opened on its own thread, so that a slow disk or codec does not hold up what is playing.
 struct Opening final : Shared {
     Str path;
+    Piece piece;
     std::unique_ptr<Decoder> file;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ~Opening() override { CloseHandle(done); }
     void run() override {
-        file = Decoder::open(path, 2);
+        file = Decoder::open_piece(path, 2, piece);
         SetEvent(done);
     }
 };
@@ -1252,7 +1292,7 @@ struct Worker final : Shared {
             nexts = now.nexts - (now.has_next ? 1 : 0);
             engine.first = now.first, engine.last = now.last, engine.chain.target = now.sound;
             engine.now.source = now.source;
-            engine.now.file = Decoder::open(now.source.path, 2);
+            engine.now.file = Decoder::open_piece(now.source.path, 2, now.source.piece);
             if (!engine.now.file) return report(AUDIO_BAD_FILE);
             jumped(now.target);
         } else if (now.on && now.seeks != seeks) {
@@ -1268,7 +1308,7 @@ struct Worker final : Shared {
             engine.next = {};
             if (now.has_next) {
                 opening = new Opening;
-                opening->path = now.next.path;
+                opening->path = now.next.path, opening->piece = now.next.piece;
                 opening->launch();
                 if (!opening->thread) drop_opening(false);
             }
@@ -1467,6 +1507,41 @@ std::unique_ptr<Decoder> Decoder::open(const Str& path, int channels, int rate) 
     auto raw = open_raw(path);
     if (!raw) return nullptr;
     return std::make_unique<Reader>(std::move(raw), channels == 1 ? 1 : 2, rate);
+}
+
+namespace {
+
+// A decoder that shows only a part of another. It counts the frames that come out, so that a file at another rate is
+// resampled across the edges as if it were not cut.
+class Slice final : public Decoder {
+    std::unique_ptr<Decoder> file;
+    long long first, length, at = 0;  // length -1: to the end of the file; at: next frame of the piece
+
+public:
+    Slice(std::unique_ptr<Decoder> f, long long from, long long to) : file(std::move(f)), first(from), length(to < 0 ? -1 : std::max(0ll, to - from)) {}
+    int read(float* out, int frames) override {
+        if (length >= 0) frames = int(std::clamp<long long>(length - at, 0, frames));
+        int n = frames > 0 ? file->read(out, frames) : 0;
+        at += n;
+        return n;
+    }
+    bool seek(long long frame) override {
+        at = std::max(0ll, frame);
+        return file->seek(first + (length >= 0 ? std::min(at, length) : at));
+    }
+    bool broken() const override { return file->broken(); }
+    int source_channels() const override { return file->source_channels(); }
+};
+
+}  // namespace
+
+std::unique_ptr<Decoder> Decoder::open_piece(const Str& path, int channels, const Piece& piece) {
+    auto file = open(path, channels);
+    const long long first = std::max(0ll, piece.first);
+    if (!file || (!first && piece.last < 0)) return file;  // the whole file
+    auto slice = std::make_unique<Slice>(std::move(file), first, piece.last);
+    if (!slice->seek(0)) return nullptr;
+    return slice;
 }
 
 double file_seconds(const Str& path) {
@@ -1793,7 +1868,7 @@ struct Recorder::Impl {
     bool stopped = false;
 };
 
-Recorder::Recorder(void* window, const Str& folder, const Str& mic) : me(std::make_unique<Impl>()) {
+Recorder::Recorder(void* window, const Str& folder, const Str& mic, const RecordOptions&) : me(std::make_unique<Impl>()) {
     me->t = new Tape;
     me->t->window = static_cast<HWND>(window), me->t->folder = folder, me->t->mic = mic;
     me->t->launch();
@@ -1903,9 +1978,9 @@ template <class F> bool read_part(Decoder& file, int channels, double start, dou
 
 }  // namespace
 
-Str save_clip(const Str& source, double start, double end, bool remove, bool boost, Str& error) {
-    auto file = Decoder::open(source, 2);
-    if (file && file->source_channels() == 1) file = Decoder::open(source, 1);
+Str save_clip(const Str& source, double start, double end, bool remove, bool boost, Str& error, const Piece& piece) {
+    auto file = Decoder::open_piece(source, 2, piece);
+    if (file && file->source_channels() == 1) file = Decoder::open_piece(source, 1, piece);
     if (!file) return error = aac_missing() ? L"Windows' Media Feature Pack is not installed" : L"the file cannot be read", Str();
     int channels = std::min(2, file->source_channels());
     start = std::max(0., start);
@@ -1926,7 +2001,14 @@ Str save_clip(const Str& source, double start, double end, bool remove, bool boo
     }
     size_t name = source.find_last_of(L"\\/"), dot = source.rfind(L'.');
     if (dot == Str::npos || (name != Str::npos && dot <= name + 1)) dot = source.size();
-    Str stem = source.substr(0, dot) + (remove ? L" cut" : L" clip"), part = stem + L"." + std::to_wstring(GetCurrentThreadId()) + L".part";
+    Str base = source.substr(0, dot);
+    if (!piece.name.empty()) {  // it can come from a cue sheet: nothing in it may lead to another folder
+        Str own;
+        for (wchar_t c : piece.name)
+            if (c >= 32 && !wcschr(L"<>:\"/\\|?*", c) && own.size() < 150) own += c;
+        base = source.substr(0, name == Str::npos ? 0 : name + 1) + own;
+    }
+    Str stem = base + (remove ? L" cut" : L" clip"), part = stem + L"." + std::to_wstring(GetCurrentThreadId()) + L".part";
     WaveFile out;
     if (!out.create(part, channels)) return error = system_text(GetLastError()), Str();
     bool ok = samples([&](short* s, int n) {
@@ -1957,6 +2039,7 @@ struct Shape final : Shared {
     static constexpr int STEP = 64, SLOW = 11025;  // one low and high for each 64/11025 s, about 6 ms
     HWND window;
     Str path;
+    Piece piece;
     // under the lock
     std::vector<short> lows, highs, detail;
     double from = 0, to = 0, want_from = 0, want_to = 0;  // seconds of detail; asked for
@@ -1982,6 +2065,10 @@ struct Shape final : Shared {
         }
         long long rate = raw->rate, at = 0, bucket = 0, edge = STEP * rate / SLOW;
         auto outline = std::make_unique<Reader>(std::move(raw), 1, 0);
+        // The outline is made at the file's own rate, so the edges of the piece are converted to it
+        const long long skip = std::max(0ll, piece.first) * rate / RATE;
+        long long rest = piece.last < 0 ? LLONG_MAX : std::max(0ll, std::max(0ll, piece.last) * rate / RATE - skip);
+        if (skip && !outline->seek(skip)) rest = 0;
         std::vector<float> block(8192);
         float low = 1e9, high = -1e9;
         while (!quit) {
@@ -1995,7 +2082,8 @@ struct Shape final : Shared {
                 read_detail(number, a, b);
                 tell(true);
             } else if (outline) {
-                int n = outline->read(block.data(), int(block.size())), most = 0;
+                int n = outline->read(block.data(), int(std::min<long long>(block.size(), rest))), most = 0;
+                rest -= n;
                 short l[128], h[128];
                 int count = 0;
                 auto keep = [&] {
@@ -2036,7 +2124,7 @@ struct Shape final : Shared {
         long long first = llround(a * RATE);
         double left = b * RATE - double(first);
         std::vector<short> found;
-        auto file = Decoder::open(path, 1);
+        auto file = Decoder::open_piece(path, 1, piece);
         if (file && file->seek(first)) {
             float in[4096];
             while (double(found.size()) < left && !quit) {
@@ -2056,9 +2144,9 @@ struct Shape final : Shared {
 
 struct Wave::Impl { Shape* s; };
 
-Wave::Wave(void* window, const Str& path) : me(std::make_unique<Impl>()) {
+Wave::Wave(void* window, const Str& path, const Piece& piece) : me(std::make_unique<Impl>()) {
     me->s = new Shape;
-    me->s->window = static_cast<HWND>(window), me->s->path = path;
+    me->s->window = static_cast<HWND>(window), me->s->path = path, me->s->piece = piece;
     me->s->launch();
 }
 

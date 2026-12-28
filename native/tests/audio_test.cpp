@@ -9,6 +9,19 @@
 
 static Str samples_dir;  // the committed sine_* files
 
+// ---------------------------------------------------------------- a leveller that can be seen
+// In place of level.cpp, so that how the engine uses the leveller shows: this one doubles the sound and counts.
+
+static int levelled = 0, level_resets = 0;  // frames it was given; times it was reset
+struct Leveller::State {};
+Leveller::Leveller() = default;
+Leveller::~Leveller() = default;
+void Leveller::reset() { level_resets++; }
+void Leveller::process(float* data, int frames) {
+    for (int i = 0; i < frames * 2; i++) data[i] *= 2;
+    levelled += frames;
+}
+
 // ---------------------------------------------------------------- saving a recording
 
 static short heard(long long i) { return short(i * 31 % 65521 - 32760); }  // every sample tells its place
@@ -278,6 +291,264 @@ static void decoding() {
     CHECK(!Decoder::open(folder + L"\\none.wav", 2) && file_seconds(folder + L"\\none.wav") == -1, "a missing file to be unreadable");
 }
 
+// ---------------------------------------------------------------- pieces of a file
+
+static std::unique_ptr<Engine> engine_of(std::unique_ptr<Decoder> file, const Sound& sound = [] { Sound s; s.volume = 100; return s; }()) {
+    auto engine = std::make_unique<Engine>();
+    engine->now.source.token = 1;
+    engine->now.file = std::move(file);
+    engine->chain.target = sound;
+    if (engine->now.file) engine->jump(0);
+    return engine;
+}
+
+static std::vector<float> render_all(Engine& engine, int block = 1024) {
+    std::vector<float> out, part(size_t(block) * 2);
+    for (int n; out.size() < 4000000 && (n = engine.render(part.data(), block)) > 0;) out.insert(out.end(), part.begin(), part.begin() + n * 2);
+    return out;
+}
+
+// frames a .. b of decoded stereo sound
+static std::vector<float> frames_of(const std::vector<float>& all, size_t a, size_t b) {
+    if (a > b || b * 2 > all.size()) return {};
+    return std::vector<float>(all.begin() + a * 2, all.begin() + b * 2);
+}
+
+static void joined_pieces(const Str& path, const char* what) {
+    char text[200];
+    auto expect = [&](bool ok, const char* expected) {
+        snprintf(text, sizeof text, "%s: %s", what, expected);
+        that(ok, text, __FILE__, __LINE__);
+    };
+    const std::vector<float> whole = render_all(*engine_of(Decoder::open(path, 2)));
+    const long long count = static_cast<long long>(whole.size() / 2);
+    expect(count > 100000, "the whole file to play");
+    if (count <= 100000) return;
+    for (long long edge : {588ll * 100, 77777ll}) {  // a CD frame's edge, and any other
+        auto engine = engine_of(Decoder::open_piece(path, 2, Piece{0, edge, L""}));
+        engine->next.source.token = 2;
+        engine->next.file = Decoder::open_piece(path, 2, Piece{edge, -1, L""});
+        expect(engine->now.file && engine->next.file, "both pieces to open");
+        if (!engine->now.file || !engine->next.file) return;
+        const std::vector<float> both = render_all(*engine);
+        expect(both == whole, "two joined pieces to equal the whole file bit for bit");
+        expect(engine->now.source.token == 2 && engine->join_at == edge, "the second piece to begin where the first ends");
+    }
+    auto middle = Decoder::open_piece(path, 2, Piece{30000, 90000, L""});
+    expect(bool(middle), "a piece in the middle to open");
+    if (!middle) return;
+    const std::vector<float> straight = decode_all(*Decoder::open(path, 2));
+    expect(decode_all(*middle) == frames_of(straight, 30000, 90000), "a piece to hold exactly its own frames");
+    float part[2048];
+    for (int at : {50000, 0, 59000}) {
+        const int n = middle->seek(at) ? middle->read(part, 1024) : -1;
+        expect(n == std::min(1024, 60000 - at) && std::vector<float>(part, part + std::max(0, n) * 2) == frames_of(straight, 30000 + at, 30000 + at + n),
+               "a jump to count from the start of the piece and not to pass its end");
+    }
+    for (long long at : {60000ll, 61000ll, 1000000000ll})
+        expect(middle->seek(at) && middle->read(part, 1024) == 0, "no sound past the end of a piece");
+    auto engine = engine_of(Decoder::open_piece(path, 2, Piece{30000, 90000, L""}));
+    engine->jump(50000);
+    expect(render_all(*engine).size() == 2 * 10000 && engine->place(0) == 50000, "the player's positions to be those in the piece");
+}
+
+static void pieces() {
+    Str folder = dir + L"\\pieces", error;
+    CreateDirectoryW(folder.c_str(), nullptr);
+    Str source = folder + L"\\album.wav", at48 = folder + L"\\48.wav", flac = folder + L"\\album.flac";
+    put(source, wav(1, 2, RATE, 16, bytes(stereo(0, 4 * RATE))));
+    put(at48, wav(1, 2, 48000, 16, bytes(stereo(0, 3 * 48000))));
+    CHECK(CopyFileW((samples_dir + L"\\sine_a.flac").c_str(), flac.c_str(), FALSE), "the sample file to be there");
+    joined_pieces(source, "WAV");
+    joined_pieces(at48, "48 kHz WAV");
+    joined_pieces(flac, "FLAC");
+    CHECK(!Decoder::open_piece(folder + L"\\none.wav", 2, Piece{10, 20, L""}), "a piece of a missing file to be unreadable");
+
+    // Clips count within the piece: seconds 1 to 3 of the file
+    const Piece piece{RATE, 3 * RATE, L"album - 05 Song"};
+    Str clip = save_clip(source, 0.5, 1, false, false, error, piece);
+    CHECK(clip == folder + L"\\album - 05 Song clip.wav", "the clip to be named after the piece, beside the file");
+    CHECK(read16(clip).samples == stereo(RATE * 3 / 2, 2 * RATE), "a clip's times to count from the start of the piece");
+    CHECK(read16(save_clip(source, 1, -1, false, false, error, piece)).samples == stereo(2 * RATE, 3 * RATE),
+          "a clip to the end to stop where the piece ends");
+    std::vector<short> left = read16(save_clip(source, 0.5, 1.5, true, false, error, piece)).samples;
+    CHECK(left.size() == size_t(RATE) * 2, "cutting a second out of a piece to leave the rest of the piece only");
+    if (left.size() == size_t(RATE) * 2) {
+        CHECK(std::vector<short>(left.begin(), left.begin() + 2000) == stereo(RATE, RATE + 1000) &&
+                  std::vector<short>(left.end() - 2000, left.end()) == stereo(3 * RATE - 1000, 3 * RATE),
+              "what is left to begin and end where the piece does");
+    }
+    CHECK(save_clip(source, 2, 3, false, false, error, piece).empty() && error == L"nothing would be left", "nothing to be saved past the end of a piece");
+    CHECK(save_clip(source, 0, 1, false, false, error, Piece{0, RATE, L"..\\..\\a/b:c*?"}) == folder + L"\\....abc clip.wav",
+          "nothing in a piece's name to lead out of the folder");
+    CHECK(save_clip(source, 0, 1, false, false, error, Piece{0, RATE, L""}) == folder + L"\\album clip.wav", "a piece without a name to use the file's");
+
+    Opening* opening = new Opening;  // how the player opens the next track
+    opening->path = source, opening->piece = piece;
+    opening->run();
+    CHECK(opening->file && decode_all(*opening->file).size() == size_t(2 * RATE) * 2, "the next track to be opened as its piece");
+    opening->release();
+}
+
+// The waveform of a piece is that of the piece alone. Each second of the file has its own level.
+static void piece_waves() {
+    Str folder = dir + L"\\waves";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    for (int rate : {RATE, 48000}) {
+        std::vector<short> samples;
+        for (int second : {1000, 3000, 5000}) samples.insert(samples.end(), size_t(rate), short(second));
+        Str path = folder + L"\\" + std::to_wstring(rate) + L".wav";
+        put(path, wav(1, 1, rate, 16, bytes(samples)));
+        Wave wave(nullptr, path, Piece{RATE, 2 * RATE, L""});
+        auto wait = [&] {
+            for (int i = 0; i < 4000 && wave.busy(); i++) Sleep(5);
+            return !wave.busy() && !wave.failed();
+        };
+        CHECK(wait(), "the waveform of a piece to be read");
+        CHECK(fabs(wave.seconds() - 1) < 0.01, "the waveform to be as long as the piece");
+        short low[100], high[100];
+        auto level = [&](double start, double span) {  // the middle of every column; the edges may be rounded by the resampler
+            wave.columns(start, span, 100, low, high);
+            bool ok = true;
+            for (int i = 2; i < 98; i++) ok &= abs(high[i] - 3000) <= 30 && abs(low[i] - 3000) <= 30;
+            return ok;
+        };
+        CHECK(level(0, 1), "the outline to show the piece's own sound from its start to its end");
+        wave.ask(0.25, 0.75);
+        CHECK(wait() && wave.has_detail(0.25, 0.75) && level(0.25, 0.5), "exact samples to be counted from the start of the piece");
+        wave.ask(0.9, 1.5);
+        CHECK(wait(), "samples around the end of the piece to be read");
+        wave.columns(1.1, 0.4, 100, low, high);
+        CHECK(*std::max_element(high, high + 100) == 0, "nothing to be shown past the end of the piece");
+    }
+}
+
+// ---------------------------------------------------------------- the leveller's place in the engine
+
+static void leveller_wiring() {
+    Str path = dir + L"\\level.wav";
+    put(path, wav(1, 2, RATE, 16, bytes(std::vector<short>(size_t(RATE) * 2, 4000))));
+    const float plain = 4000 / 32768.f;
+    Sound sound;
+    sound.volume = 100;
+    CHECK(!sound.leveller, "the leveller to be off unless switched on");
+
+    levelled = level_resets = 0;
+    auto engine = engine_of(Decoder::open(path, 2), sound);
+    CHECK(render_all(*engine) == std::vector<float>(size_t(RATE) * 2, plain) && !levelled, "switched off, the leveller to be left out");
+
+    sound.leveller = true;
+    sound.volume = 50;  // a quarter of the loudness
+    engine = engine_of(Decoder::open(path, 2), sound);
+    float block[2048], shown[64];
+    level_resets = levelled = 0;
+    CHECK(engine->render(block, 1024) == 1024 && block[0] == plain / 2 && block[2047] == plain / 2 && levelled == 1024,
+          "switched on, the sound to go through the leveller once");
+    CHECK(engine->display(1024, shown, 64) == 64 && shown[0] == 2 * plain, "the leveller to come before the equalizer and the volume");
+    engine->jump(100);
+    CHECK(level_resets == 1, "a jump to reset the leveller");
+
+    level_resets = levelled = 0;
+    engine = engine_of(Decoder::open_piece(path, 2, Piece{0, 5000, L""}), sound);
+    engine->next.source.token = 2, engine->next.file = Decoder::open_piece(path, 2, Piece{5000, 10000, L""});
+    render_all(*engine);
+    CHECK(level_resets == 1 && levelled == 10000, "a join not to reset the leveller");
+
+    sound.leveller = false, sound.volume = 100;
+    engine = engine_of(Decoder::open(path, 2), sound);
+    engine->render(block, 1024);
+    engine->chain.target.leveller = true;
+    level_resets = 0;
+    engine->render(block, 1024);
+    CHECK(level_resets == 1 && block[0] == plain && block[2046] > 1.99f * plain && fabsf(block[1024] - 1.5f * plain) < 0.01f * plain,
+          "switched on while playing, the leveller to fade in over one block");
+    engine->render(block, 1024);
+    CHECK(block[0] == 2 * plain && block[2047] == 2 * plain, "then to work on all of the sound");
+    engine->chain.target.leveller = false;
+    engine->render(block, 1024);
+    CHECK(block[0] == 2 * plain && block[2046] < 1.01f * plain && fabsf(block[1024] - 1.5f * plain) < 0.01f * plain,
+          "switched off while playing, the leveller to fade out over one block");
+    levelled = 0;
+    engine->render(block, 1024);
+    CHECK(block[0] == plain && !levelled, "then to be left out");
+}
+
+// ---------------------------------------------------------------- a disk that cannot be read
+
+// Part of the file is locked by another handle, so reading it fails as on a damaged disk.
+struct Locked {
+    HANDLE file;
+    DWORD from, size;
+    bool ok;
+    Locked(const Str& path, DWORD f, DWORD n) : from(f), size(n) {
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        ok = file != INVALID_HANDLE_VALUE && LockFile(file, from, 0, size, 0);
+    }
+    ~Locked() {
+        if (ok) UnlockFile(file, from, 0, size, 0);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+};
+
+static void read_error(const Str& path, const char* what, DWORD from = 0) {  // from: what to lock; 0: the middle
+    char text[200];
+    auto expect = [&](bool ok, const char* expected) {
+        snprintf(text, sizeof text, "%s: %s", what, expected);
+        that(ok, text, __FILE__, __LINE__);
+    };
+    auto file = Decoder::open(path, 2);
+    expect(bool(file), "the file to open");
+    if (!file) return;
+    const size_t whole = decode_all(*file).size();
+    expect(whole > 0 && !file->broken(), "a readable file not to count as damaged");
+    file.reset();
+
+    Locked part(path, from ? from : DWORD(get(path).size() / 2), 2000);
+    expect(part.ok, "the test to be able to lock a part of the file");
+    Str error;
+    Str saved = save_clip(path, 0, -1, false, false, error);
+    expect(saved.empty() && error == L"part of the file cannot be read", "a clip over the unreadable part to be refused");
+    if (!saved.empty()) DeleteFileW(saved.c_str());
+    auto piece = Decoder::open_piece(path, 2, Piece{0, 1ll << 40, L""});  // the whole file, as a piece
+    expect(bool(piece), "the start of the file to open all the same");
+    if (!piece) return;
+    decode_all(*piece);
+    expect(piece->broken(), "a read error to count as damage, also seen through a piece");
+}
+
+// stb_vorbis reads the whole of the small sample at once, so its sound pages are written fourteen times over. The place
+// locked in it is far enough from the end that finding the length, which reads the last 64 KB, does not come across it.
+static std::string long_ogg(const std::string& data) {
+    std::vector<size_t> pages;
+    for (size_t at = data.find("OggS"); at != std::string::npos; at = data.find("OggS", at + 4)) pages.push_back(at);
+    if (pages.size() < 3) return data;
+    std::string body = data.substr(pages[2]);
+    for (size_t at = body.find("OggS"); at != std::string::npos; at = body.find("OggS", at + 4)) body[at + 5] &= ~4;  // not the end yet
+    std::string out = data.substr(0, pages[2]);
+    for (int i = 0; i < 13; i++) out += body;
+    return out + data.substr(pages[2]);
+}
+
+static void read_errors() {
+    Str folder = dir + L"\\errors";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    put(folder + L"\\a.wav", wav(1, 2, RATE, 16, bytes(stereo(0, 3 * RATE))));
+    read_error(folder + L"\\a.wav", "WAV");
+    put(folder + L"\\a.ogg", long_ogg(get(samples_dir + L"\\sine_a.ogg")));
+    CHECK(get(folder + L"\\a.ogg").size() > 26000 + 65536 + (1 << 14), "the long OGG to be long enough");
+    read_error(folder + L"\\a.ogg", "OGG", 24000);
+    for (const wchar_t* name : {L"sine_a.flac", L"sine_a.mp3", L"sine_a.m4a"}) {
+        const bool m4a = !wcscmp(name, L"sine_a.m4a");
+        if (m4a && !media_foundation()) {
+            not_checked("M4A read errors");
+            continue;
+        }
+        Str path = folder + L"\\" + name;
+        CHECK(CopyFileW((samples_dir + L"\\" + name).c_str(), path.c_str(), FALSE), "the sample file to be there");
+        read_error(path, m4a ? "M4A" : wcsstr(name, L"mp3") ? "MP3" : "FLAC");
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     dir = start(argc, argv);
     if (argc < 3) return 2;
@@ -287,5 +558,9 @@ int wmain(int argc, wchar_t** argv) {
     failed_writes();
     clips();
     decoding();
+    pieces();
+    piece_waves();
+    leveller_wiring();
+    read_errors();
     return finish("audio");
 }

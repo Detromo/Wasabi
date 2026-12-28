@@ -1,4 +1,4 @@
-// run.ps1: fast alone links aac miniaudio
+// run.ps1: fast alone links aac level miniaudio
 // Files made by Windows' own encoders, and damage to them. Usage: media_test.exe <temp folder>
 // It runs alone: the program under test gives up on Windows after 3 or 10 s without an answer, so a busy laptop could
 // make it fail for no fault of its own.
@@ -93,13 +93,27 @@ static void short_header(const Str& good) {
                   {2.5, 2.9, false, false, "a clip past the stated end"}});
 }
 
-// A file that has lost its end: a jump into what is missing is refused.
+// A file that has lost its end: a jump into what is missing is refused, and so is sound that just stops short.
 static void lost_end(const Str& good) {
     const std::string whole = get(good);
     Str path = dir + L"\\lost end.wma";
     put(path, whole.substr(0, whole.size() * 2 / 5));
     broken_clips(path, "WMA without its end",
                  {{2.5, 2.9, true, false, "cutting a part out"}, {2.5, 2.9, true, true, "cutting a part out, boosted"}});
+
+    put(path, whole.substr(0, whole.size() * 3 / 5));  // played from the start, without a jump that could fail
+    broken_clips(path, "WMA cut short",
+                 {{0, -1, false, false, "a clip of the whole file"}, {0.5, 2.9, false, false, "a clip over the loss"},
+                  {0, 2.9, false, true, "a boosted clip over the loss"}});
+    {
+        Watch cut_short("WMA cut short");
+        auto file = Decoder::open(path, 2);
+        CHECK(bool(file), "a WMA cut short to open");
+        if (file) {
+            const size_t count = decode_all(*file).size() / 2;
+            CHECK(count > 0 && count < size_t(TONE - RATE / 2) && file->broken(), "a WMA that stops short of its length to count as damaged");
+        }
+    }
 
     put(path, whole);
     Watch watch("WMA that loses its end while open");
@@ -129,6 +143,33 @@ static void broken_play(const Str& bad, const Str& good) {
     std::vector<float> block(2048);
     for (int i = 0; i < 1000 && engine->join_at < 0 && engine->render(block.data(), 1024) > 0; i++) {}
     CHECK(engine->join_at < 0 && engine->now.source.token == 1 && engine->now.file->broken(), "a broken file not to be joined to the next");
+}
+
+static void broken_clips_locked(const Str& path) {  // broken_clips() reads the whole file, which is locked here
+    Str error, saved = save_clip(path, 0, -1, false, false, error);
+    CHECK(saved.empty() && error == L"part of the file cannot be read", "raw AAC: a clip over the unreadable part to be refused");
+    if (!saved.empty()) DeleteFileW(saved.c_str());
+}
+
+// A disk that cannot be read, in bare AAC: a part of the file is locked by another handle.
+static void unreadable_part(const Str& good) {
+    const DWORD half = DWORD(get(good).size() / 2);
+    HANDLE other = CreateFileW(good.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    Watch watch("raw AAC with a part that cannot be read");
+    auto open = Decoder::open(good, 2);  // before the lock: all frames are found, and one then cannot be read
+    const bool locked = other != INVALID_HANDLE_VALUE && LockFile(other, half, 0, 2000, 0);
+    CHECK(open && locked, "raw AAC: the test to be able to open the file and lock a part of it");
+    if (open && locked) {
+        decode_all(*open);
+        CHECK(open->broken(), "raw AAC: a frame that cannot be read while playing to count as damage");
+        open = Decoder::open(good, 2);  // after it: the frames can only be counted up to the lock
+        CHECK(open && decode_all(*open).size() / 2 < size_t(TONE * 3 / 4) && open->broken(),
+              "raw AAC: frames that cannot be counted to count as damage");
+        open.reset();
+        broken_clips_locked(good);
+    }
+    if (locked) UnlockFile(other, half, 0, 2000, 0);
+    if (other != INVALID_HANDLE_VALUE) CloseHandle(other);
 }
 
 // Damage that once made Media Foundation wait for ever after a jump: how long one sound frame in the fourth fragment
@@ -306,6 +347,7 @@ static void made_formats(const Str& folder) {
         format(path, w.what, TONE, w.allowed, 2, w.any_start);
         healthy(path, w.what);
         if (w.codec == MFAudioFormat_WMAudioV8) lost_end(path);
+        if (w.container == &MFTranscodeContainerType_ADTS) unreadable_part(path);
         damaged(path, w.what);
         if (w.container == &FRAGMENTED_MP4) moved_index(path), damaged_index(path), damaged_length(path), short_header(path);
     }

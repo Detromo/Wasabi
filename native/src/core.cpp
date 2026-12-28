@@ -504,6 +504,12 @@ static const struct Field {
     FIELD(subfolders, BOOL, 0, 0, nullptr),
     FIELD(reverse, BOOL, 0, 0, nullptr),
     FIELD(presets, TEXT, 0, 0, nullptr),
+    FIELD(album_gain, BOOL, 0, 0, nullptr),
+    FIELD(leveller, BOOL, 0, 0, nullptr),
+    FIELD(record_flac, BOOL, 0, 0, nullptr),
+    FIELD(record_stereo, BOOL, 0, 0, nullptr),
+    FIELD(record_48k, BOOL, 0, 0, nullptr),
+    FIELD(record_playing, BOOL, 0, 0, nullptr),
 #undef FIELD
 };
 
@@ -783,6 +789,11 @@ Track& Playlist::at(TrackId id) {
     static Track none;
     if (id < 0 || size_t(id) >= all.size()) return none = Track();
     return all[size_t(id)];
+}
+
+bool Playlist::resolve(TrackId id) {  // cue sheets cannot be read yet
+    const Track& t = at(id);
+    return !t.path.empty() && !(t.piece() && t.file.empty());
 }
 
 bool Playlist::load(const Str& path, Str& error) {

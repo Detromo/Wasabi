@@ -56,6 +56,7 @@ unsigned big(const unsigned char* p) { return unsigned(p[0]) << 24 | p[1] << 16 
 
 struct Layout {  // what the headers say
     bool mp4 = false, sound = false, damaged = false;
+    bool unread = false;               // the file reported an error: the frames found are not all there is
     unsigned scale = 0, rate = 0;      // media time scale; sample rate
     double seconds = -1;               // of the media
     long long skip = 0, total = -1;    // in time scale units: encoder delay and real length; total -1: unknown
@@ -280,6 +281,7 @@ Layout layout(const Str& path, bool index = false) {
         all.plain = all.sound && index && all.channels;
         if (all.sound) all.seconds = double(frames) * 1024 / all.rate;
     }
+    all.unread = ferror(f);
     fclose(f);
     return all;
 }
@@ -428,6 +430,7 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
         in->SetBlob(MF_MT_USER_DATA, user.data(), UINT32(user.size()));
         if (FAILED(decoder->SetInputType(0, in.p, 0)) || !output() || !next()) return false;
         block = left, fixed = true;
+        broken |= plan.unread;
         return measured() && seek(0);
     }
     bool output() {  // choose float sound; again when the decoder finds out more about the file
@@ -454,6 +457,7 @@ struct Plain final : Base {  // frames found by ourselves, decoded one by one
         if (size > 768u * unsigned(std::max(2, channels)) + 64) return frame++, false;  // impossible, and the decoder would hang
         if (FAILED(media.sample(&sample)) || FAILED(media.memory(std::max<DWORD>(1, size), &memory)) || FAILED(memory->Lock(&to, nullptr, nullptr))) return false;
         bool ok = !_fseeki64(file, plan.places[frame], SEEK_SET) && fread(to, 1, size, file) == size;
+        if (!ok && ferror(file)) broken = true;  // skipped like a damaged frame, but not to pass for whole
         memory->Unlock();
         memory->SetCurrentLength(size);
         sample->AddBuffer(memory.p);
@@ -593,6 +597,7 @@ template <class F> bool answered(const std::shared_ptr<Source>& source, F call) 
 
 struct Other final : Base {  // Media Foundation's own reader
     bool ended = false;  // jumped past the end: the reader stays where it was, and must not be asked
+    long long reached = -1;  // end of the last sound since a jump; -1: none came
     std::shared_ptr<Source> source = std::make_shared<Source>();  // empty once a call was given up
 
     using Base::Base;
@@ -618,6 +623,7 @@ struct Other final : Base {  // Media Foundation's own reader
         rate = source->rate, channels = source->channels;
         return measured() && (!skip || seek(0));
     }
+    long long stated() const { return total >= 0 ? skip + total : llround(plan.seconds * rate); }  // the end; < 0: unknown
     bool next(long long* at = nullptr) override {
         drop();
         while (!ended) {
@@ -634,10 +640,15 @@ struct Other final : Base {  // Media Foundation's own reader
                 IMFMediaBuffer* all;
                 if (FAILED(sample->ConvertToContiguousBuffer(&all)) || !take(all)) return false;
                 if (at) *at = llround(double(time) * rate / 1e7);
+                reached = llround(double(time) * rate / 1e7) + left;
                 if (left) return true;
                 drop();
             }
-            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) return false;
+            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) {
+                // A cut file just ends. More than half a second before the stated length (WMA's is not exact) is damage
+                if ((reached < 0 ? place : reached) < stated() - rate / 2) broken = true;
+                return false;
+            }
         }
         return false;
     }
@@ -654,7 +665,8 @@ struct Other final : Base {  // Media Foundation's own reader
             if (!ask([time](Source& s) { s.result = s.reader->SetCurrentPosition(GUID_NULL, time); })) return true;
             ended = FAILED(source->result);  // past the end
             // Refused before the end that the headers give: what follows cannot be read
-            if (ended && to < (total >= 0 ? skip + total : llround(plan.seconds * rate))) broken = true;
+            if (ended && to < stated()) broken = true;
+            reached = -1;
             if (!next(&at)) return true;
             if (!plan.mp4) at = (at + 255) / 256 * 256;  // its times are cut to whole ms; its blocks are 256 frames or a multiple
             // The index at the end of a file in fragments, as Windows writes it, can be a frame early

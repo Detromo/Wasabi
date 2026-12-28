@@ -148,6 +148,61 @@ static void settings() {
     CHECK(get(file) == whole && !exists(file + L".tmp"), "the old settings intact after a failed save");
 }
 
+static void new_settings() {
+    const std::pair<const char*, bool Settings::*> added[] = {
+        {"album_gain", &Settings::album_gain},       {"leveller", &Settings::leveller},   {"record_flac", &Settings::record_flac},
+        {"record_stereo", &Settings::record_stereo}, {"record_48k", &Settings::record_48k}, {"record_playing", &Settings::record_playing}};
+    Str file = dir + L"\\new settings.json";
+    Settings s;
+    put(file, "{\"volume\": 33, \"fade\": false}");  // as an earlier version wrote it
+    s.load(file);
+    for (const auto& [name, field] : added) CHECK(!(s.*field), "settings from before to load with the new choices off");
+    CHECK(s.volume == 33 && !s.fade, "settings from before to keep what they said");
+    for (const auto& [name, field] : added) {
+        put(file, std::string("{\"") + name + "\": true}");
+        s.load(file);
+        int on = 0;
+        for (const auto& other : added) on += s.*other.second;
+        CHECK(s.*field && on == 1, "each new setting to load under its own name");
+        s = Settings();
+        s.*field = true;
+        CHECK(s.save(file), "settings to be saved");
+        Settings back;
+        back.load(file);
+        CHECK(back.*field, "each new setting to read back as saved");
+        for (const char* bad : {"1", "\"true\"", "null", "[true]"}) {
+            put(file, std::string("{\"volume\": 33, \"") + name + "\": " + bad + "}");
+            s.load(file);
+            CHECK(!(s.*field) && s.volume == 33, "a damaged new setting to give off, and to spoil nothing else");
+        }
+    }
+}
+
+static void cue_identity() {
+    Track plain;
+    plain.path = L"C:\\m\\album.flac";
+    CHECK(!plain.piece() && plain.audio() == plain.path && plain.from == 0 && plain.to == -1, "an ordinary track to be its own sound file");
+    Track cue;
+    cue.path = L"C:\\m\\album.cue|05", cue.file = L"C:\\m\\album.flac";
+    CHECK(cue.piece() && cue.audio() == cue.file && cue.path == L"C:\\m\\album.cue|05", "a cue track to be a piece of its sound file");
+
+    Str here = folder(L"resolve"), error;
+    put(here + L"\\a.mp3", "1");
+    Playlist p;
+    CHECK(p.load(here, error) && p.tracks.size() == 1, "a track to ask about");
+    if (p.tracks.size() != 1) return;
+    TrackId id = p.tracks[0];
+    CHECK(p.resolve(id), "nothing to read for an ordinary track");
+    CHECK(!p.resolve(-1) && !p.resolve(99), "no such track not to resolve");
+    p.at(id).path = here + L"\\a.cue|01";
+    CHECK(!p.resolve(id), "a cue track whose sheet was not read to stay unresolved");
+    p.at(id).file = here + L"\\a.mp3";
+    CHECK(p.resolve(id), "a cue track that knows its sound file to be ready");
+
+    Tags none;
+    CHECK(std::isnan(none.album_gain) && std::isnan(none.album_peak), "no album gain unless a file has one");
+}
+
 static void bookmarks() {
     Str file = dir + L"\\marks\\bookmarks.json";
     {
@@ -386,6 +441,8 @@ int wmain(int argc, wchar_t** argv) {
     renaming();
     env_file();
     settings();
+    new_settings();
+    cue_identity();
     bookmarks();
     playlist();
     queue_and_shuffle();

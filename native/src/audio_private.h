@@ -19,6 +19,9 @@ double aac_seconds(const Str& path);  // from the headers, without Media Foundat
 std::unique_ptr<Raw> open_wma(const Str& path);
 double wma_seconds(const Str& path);
 bool aac_missing();                   // true if the last failure was Windows lacking Media Foundation
+bool is_opus(FILE*);                  // Ogg with Opus inside
+std::unique_ptr<Raw> open_opus(FILE*);
+double opus_seconds(FILE*);
 
 extern "C" {  // miniaudio.c
 void* wav_open(void* file, int* rate, int* channels, int* floats, long long* length);
