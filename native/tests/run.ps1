@@ -79,6 +79,7 @@ try {
     Write-Host 'An earlier test run was stopped half way; carrying on'  # the mutex is ours now; unfinished files have no key
 }
 try {
+if ($env:WASABI_LOCK_HELD) { [IO.File]::WriteAllText($env:WASABI_LOCK_HELD, '') }  # check.ps1 starts its time limit here
 
 function Remove-Folder([IO.DirectoryInfo]$folder) {  # a link inside is removed itself, never what it points to
     foreach ($item in $folder.GetFileSystemInfos()) {
