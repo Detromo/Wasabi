@@ -8,6 +8,7 @@
 #include <math.h>
 #include <algorithm>
 #include <memory>
+#include <thread>
 
 using namespace check;
 
@@ -639,7 +640,8 @@ static void long_run() {
         if (!part) return;
         float some[2048];
         bool always = true;
-        for (long long i = 0; i < 4000000 && radio.state().heard < month + 3600; i += 64) {
+        for (const ULONGLONG end = GetTickCount64() + 60000; GetTickCount64() < end && radio.state().heard < month + 3600;) {
+            if (radio_buffered(radio) < 64 * 1024) Sleep(1);  // reading is faster than the server sends: wait for it
             for (int k = 0; k < 64; k++) always = part->read(some, 1024) == 1024 && always, ticks += 23;
         }
         const RadioState s = radio.state();
@@ -1081,6 +1083,37 @@ static void invisible() {
 
 // ---------------------------------------------------------------- the playback thread's stack
 
+// ---------------------------------------------------------------- let go of on another thread
+
+// The playback thread made the AAC decoder and has ended; the last owner lets go elsewhere. Run before anything else:
+// COM left behind by another case would hide what this is about
+static void released_elsewhere() {
+    for (int how = 0; how < 3; how++) {
+        printf("     let go on another thread: %s\n",
+               how == 0 ? "after a plain thread" : how == 1 ? "after a thread that had COM" : "before any part()");
+        fflush(stdout);
+        fresh();
+        Site station([&](net::Conn& c) { give(c, "", aac); });
+        std::shared_ptr<Radio> radio;
+        std::unique_ptr<Raw> part;
+        float some[2048];
+        std::thread([&] {
+            const bool com = how == 1 && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            radio = std::make_shared<Radio>(nullptr, station.server.url(), Home::Refuse);
+            until([&] { return radio_buffered(*radio) >= aac.size(); });
+            ticks += 10000;
+            if (how < 2 && (part = radio->part())) part->read(some, 1024);
+            if (com) CoUninitialize();
+        }).join();
+        if (how < 2) {
+            CHECK(part && part->read(some, 1024) == 1024, "sound from a part made on a thread that has ended");
+        }
+        part.reset();
+        radio.reset();
+        CHECK(until([] { return radio_threads() == 0; }), "let go of");
+    }
+}
+
 static size_t deepest;
 static DWORD WINAPI on_small_stack(void*) {
     listen("", vorbis, vorbis.size());
@@ -1109,6 +1142,7 @@ int wmain(int argc, wchar_t** argv) {
         if (both[1]) return WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_OBJECT_0;
         return WaitForSingleObject(stop, 0) != WAIT_OBJECT_0;
     };
+    released_elsewhere();
     HANDLE thread = CreateThread(nullptr, 512 * 1024, on_small_stack, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);

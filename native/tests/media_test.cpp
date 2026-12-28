@@ -8,6 +8,7 @@
 #include <mfreadwrite.h>
 #include <mftransform.h>
 #include <string>
+#include <thread>
 #include <vector>
 #include "audio_check.h"
 
@@ -322,6 +323,30 @@ static void healthy(const Str& path, const char* what) {
     that(!held, text, __FILE__, __LINE__);
 }
 
+// A file opened on one thread may be read and let go of on another, also after the first has ended (a scan that is given
+// up, a player that goes away). Nothing else in the process may hold COM meanwhile, or this shows nothing: making the
+// files does, so this runs in a process of its own
+static void released_elsewhere(const Str& path) {
+    const bool wma = path.size() > 4 && !path.compare(path.size() - 4, 4, L".wma");
+    const std::string name(path.begin() + path.find_last_of(L'\\') + 1, path.end());
+    for (int how = 0; how < 2; how++) {
+        printf("     %s, let go on another thread after %s\n", name.c_str(), how ? "a thread that had COM" : "a plain thread");
+        fflush(stdout);
+        std::unique_ptr<Raw> raw;
+        float some[1024 * 8];
+        std::thread([&] {
+            const bool com = how && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            raw = wma ? open_wma(path) : open_aac(path);
+            if (raw) raw->read(some, 512);
+            if (com) CoUninitialize();
+        }).join();
+        char text[200];
+        snprintf(text, sizeof text, "%s: sound after the thread that opened it has ended", name.c_str());
+        that(raw && raw->read(some, 512) > 0 && raw->seek(0) && raw->read(some, 512) > 0, text, __FILE__, __LINE__);
+        raw.reset();
+    }
+}
+
 // Not tested here: HE-AAC, and M4A tags for gapless length other than the committed sample's.
 static void made_formats(const Str& folder) {
     struct Want { const wchar_t* name; const char* what; GUID codec; const GUID* container; double allowed; bool any_start; };
@@ -354,9 +379,33 @@ static void made_formats(const Str& folder) {
     if (com) CoUninitialize();
 }
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && !wcscmp(argv[1], L"--released")) {
+        released_elsewhere(argv[2]);
+        return failed ? 1 : 0;
+    }
     dir = start(argc, argv);
     Str folder = dir + L"\\decode";
     CreateDirectoryW(folder.c_str(), nullptr);
     made_formats(folder);
+    for (const wchar_t* name : {L"made.aac", L"alac.m4a", L"made.wma", L"fragments.mp4"}) {
+        const Str path = folder + L"\\" + name;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;  // Windows has no encoder for it
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        Str command = L"\"" + Str(self) + L"\" --released \"" + path + L"\"";
+        STARTUPINFOW how{};
+        how.cb = sizeof how;
+        PROCESS_INFORMATION child{};
+        DWORD code = 1;
+        fflush(stdout);
+        if (CreateProcessW(self, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &how, &child)) {
+            if (WaitForSingleObject(child.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
+            else TerminateProcess(child.hProcess, 1);
+            CloseHandle(child.hThread), CloseHandle(child.hProcess);
+        }
+        char text[200];
+        snprintf(text, sizeof text, "%ls: to be let go of on another thread without a crash (exit code %lu)", name, code);
+        that(!code, text, __FILE__, __LINE__);
+    }
     return finish("media");
 }

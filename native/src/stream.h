@@ -85,7 +85,8 @@ inline bool parse(const Page& page, Head& head) {
 // opus.cpp: a decoder at 48 kHz whose channels come out in Windows' order, with the header's gain. null: refused
 OpusMSDecoder* make_opus(const ogg::Head&);
 
-// aac.cpp: Windows' AAC decoder, fed raw frames (without their ADTS headers). Use it on one thread.
+// aac.cpp: Windows' AAC decoder, fed raw frames (without their ADTS headers). Use it on one
+// thread at a time; it may be destroyed on any.
 class AacFrames {
 public:
     // config: AudioSpecificConfig. null: Windows cannot decode it

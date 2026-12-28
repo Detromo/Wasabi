@@ -49,6 +49,11 @@ BOOL CALLBACK load_media(PINIT_ONCE, void*, void**) {
                   get(plat, "MFCreateMediaType", media.media_type) && get(plat, "MFCreateSample", media.sample) &&
                   get(plat, "MFCreateMemoryBuffer", media.memory) && get(plat, "MFCreateMFByteStreamOnStream", media.stream) &&
                   get(rw, "MFCreateSourceReaderFromByteStream", media.reader);
+    // The decoders below may be let go of on any thread, also after the one that made them has ended. COM would unload
+    // them with the last thread that had asked for it, so it is held here, once, until the program ends
+    HRESULT(WINAPI * hold_com)(void**);  // CoIncrementMTAUsage, which the headers for Windows 7 do not declare
+    void* held;
+    media.ready = media.ready && get(GetModuleHandleW(L"combase.dll"), "CoIncrementMTAUsage", hold_com) && SUCCEEDED(hold_com(&held));
     return TRUE;
 }
 
@@ -354,15 +359,12 @@ struct Part final : IStream {
 struct Base : Raw {  // what both ways share
     Str path;
     Layout plan;
-    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    DWORD thread = GetCurrentThreadId();
     IMFMediaBuffer* buffer = nullptr;
     const float* data = nullptr;  // locked
     int left = 0;                 // frames in it
     long long place = 0, skip = 0, total = -1;  // place: next frame to give, counted from the start of the media
 
     explicit Base(const Str& p, Layout&& l) : path(p), plan(std::move(l)) {}
-    ~Base() override { if (com && thread == GetCurrentThreadId()) CoUninitialize(); }
     virtual bool next(long long* at = nullptr) = 0;  // the next piece of decoded sound; at: its place, if it is known
     bool take(IMFMediaBuffer* b) {
         BYTE* bytes;
@@ -722,13 +724,7 @@ template <class T> std::unique_ptr<Raw> try_open(const Str& path, Layout&& plan)
 }  // namespace
 
 struct AacFrames::Impl {
-    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    DWORD thread = GetCurrentThreadId();
     Transform t;
-    ~Impl() {
-        if (t.decoder.p) t.decoder.p->Release(), t.decoder.p = nullptr;  // before there is no more COM
-        if (com && thread == GetCurrentThreadId()) CoUninitialize();
-    }
 };
 
 AacFrames::AacFrames(Impl* impl) : me(impl) {}
