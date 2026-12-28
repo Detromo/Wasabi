@@ -337,7 +337,7 @@ void App::record() {
     level = level_peak = 0;
     recorder = std::make_unique<Recorder>(window, out, set.mic);
     dismiss();
-    mic->ask(set.mic);
+    ask_mic();
     SetTimer(window, T_MIC, 1000, nullptr);  // muted in Windows? Also asked in the background and in a pause
     show();
 }
@@ -346,6 +346,7 @@ void App::stop_recording() {
     KillTimer(window, T_MIC);
     Str path = done->stop(), error = done->error();
     level = level_peak = 0;
+    ask_mic();  // back to the chosen microphone
     if (!path.empty()) {
         add_file(path, done->seconds());
         cut_follow();
@@ -353,6 +354,9 @@ void App::stop_recording() {
     show();
     if (!error.empty()) fail(path.empty() ? L"Cannot record" : L"Recording stopped", error);
     else say(path.empty() ? L"Nothing was recorded" : L"Saved " + file_name(path));
+}
+void App::ask_mic(int level, int muted) {
+    mic->ask(watched_mic(recorder ? recorder->mic_id() : Str(), set.mic), level, muted);
 }
 // List and select a file this program just made, if its folder is open.
 void App::add_file(const Str& path, double seconds) {
@@ -1099,7 +1103,7 @@ void App::main_menu() {
     add(o, 200, L"Windows default", set.output.empty());
     for (size_t i = 0; i < outs.size(); i++) add(o, 201 + int(i), escaped(outs[i]), set.output == outs[i]);
     for (int i = 0; i < 4; i++) add(k, 300 + i, i == 3 ? L"Off" : HOTKEYS[i], set.hotkey == HOTKEYS[i]);
-    add_menu(menu, m, L"Microphone");
+    add_menu(menu, m, recorder ? L"Microphone for the next recording" : L"Microphone");
     add_menu(menu, o, L"Play on");
     add_menu(menu, k, L"Record from any program");
     add(menu, 1, L"Media keys and Windows media controls", set.media_keys);
@@ -1126,7 +1130,7 @@ void App::main_menu() {
         say(L"Playing on " + (set.output.empty() ? Str(L"the Windows default") : set.output));
     } else if (choice >= 100) {
         set.mic = choice == 100 ? L"" : mics[choice - 101];
-        mic->ask(set.mic);
+        ask_mic();
     } else if (choice == 1) {
         set.media_keys = !set.media_keys;
         name_window();
@@ -1451,7 +1455,7 @@ static void press(App& a, float x, float y, bool twice) {
         }
         case On::Clock: a.set.remaining = !a.set.remaining; a.dirty_live(); break;
         case On::Clip: a.clipped = false; a.dirty_live(); break;
-        case On::Mute: a.mic->ask(a.set.mic, -1, !a.mic->muted()); break;
+        case On::Mute: a.ask_mic(-1, !a.mic->muted()); break;
         case On::Seek: if (!a.playing || a.list.at(a.current).seconds <= 0) a.pressed = false; break;
         case On::Rows: {
             int i = a.top_row + int((y - a.rows_area().y - a.skin().rows.pad) * a.scale) / a.row_height();
@@ -1506,7 +1510,7 @@ static void motion(App& a, float x, float y) {
             break;
         }
         case On::Volume: a.set_volume(int(std::round(along(s.volume) * 100))); break;
-        case On::Gain: a.mic->ask(a.set.mic, int(std::round(along(s.gain) * 100))); break;
+        case On::Gain: a.ask_mic(int(std::round(along(s.gain) * 100))); break;
         case On::Seek: a.drag_seconds = along(s.seek) * a.list.at(a.current).seconds; a.dirty_slider(s.seek); a.dirty(a.clock_area()); break;
         case On::Fader: {
             float up = 1 - 2 * std::clamp((y - a.top(Panel::Eq) - EQ_TOP) / EQ_TALL, 0.f, 1.f);
@@ -1563,7 +1567,7 @@ void App::remote(UINT m, WPARAM w, LPARAM l) {
     if (twice || (m == WM_MEDIA && ((l == 1 && live()) || (l == 2 && !live())))) return;
     if (w == HOTKEY_RECORD) {
         show_window();
-        record();
+        if (hotkey_may_record(problem)) record();
     } else key(w == HOTKEY_PLAY ? VK_MEDIA_PLAY_PAUSE : w == HOTKEY_STOP ? VK_MEDIA_STOP : w == HOTKEY_PREV ? VK_MEDIA_PREV_TRACK : VK_MEDIA_NEXT_TRACK, false);
 }
 
@@ -1609,7 +1613,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 message.clear();
                 dirty_live();
             } else if (w == T_MIC) {
-                mic->ask(set.mic);
+                ask_mic();
             } else if (w == T_FILES) {
                 KillTimer(window, w);
                 if (!waiting_add.empty()) add_from_explorer(std::move(waiting_add));
@@ -1654,7 +1658,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 cancel_edit();
                 scroll(-3 * up);
             } else if (s.on == On::Fader || s.on == On::Level) set_fader(s.i, fader(s.i) + up * (s.i > BANDS ? 5 : 1));
-            else if (s.on == On::Gain && mic->level() >= 0) mic->ask(set.mic, std::clamp(mic->level() + 5 * up, 0, 100));
+            else if (s.on == On::Gain && mic->level() >= 0) ask_mic(std::clamp(mic->level() + 5 * up, 0, 100));
             else if (s.on == On::Seek && playing) cut_go(position() + 5 * up);
             else if (y < (shaded ? float(BAR_H) : skin().height)) set_volume(set.volume + 5 * up);
             return 0;
@@ -1677,7 +1681,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             SetBkColor(HDC(w), skin().entry);
             return LRESULT(edit_brush);
         case WM_ACTIVATE:
-            if (LOWORD(w)) mic->ask(set.mic);  // it may have changed in Windows
+            if (LOWORD(w)) ask_mic();  // it may have changed in Windows
             break;
         case WM_SETFOCUS: return 0;
         case WM_SIZE:
@@ -1825,7 +1829,7 @@ bool App::start(HINSTANCE module) {
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     SetFocus(window);
-    mic->ask(set.mic);
+    ask_mic();
     return true;
 }
 

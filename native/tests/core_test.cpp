@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <set>
 #include <vector>
+#include "../src/app.h"  // only its inline decisions: no window, no sound device
 #include "../src/core.h"
 #include "check.h"
 
@@ -362,6 +363,21 @@ static void tags() {
     CHECK(longest <= 8192, "cut off and damaged tags to be read without crashing, texts limited");
 }
 
+static void recording_decisions() {
+    CHECK(hotkey_may_record(L""), "the record hotkey to work when there is no failure to see");
+    CHECK(!hotkey_may_record(L"Recording stopped"), "the record hotkey to leave a failed recording on screen");
+    CHECK(!hotkey_may_record(L"Cannot record"), "the record hotkey to leave a failed start on screen");
+
+    MicTarget idle = watched_mic(L"", L"Headset");
+    CHECK(idle.mic == L"Headset" && !idle.by_id, "the chosen microphone when nothing is recorded");
+    MicTarget standard = watched_mic(L"", L"");
+    CHECK(standard.mic.empty() && !standard.by_id, "the Windows default when none is chosen");
+    MicTarget busy = watched_mic(L"{opened}", L"Headset");
+    CHECK(busy.mic == L"{opened}" && busy.by_id, "the microphone being recorded, though another is chosen now");
+    MicTarget was_default = watched_mic(L"{opened}", L"");
+    CHECK(was_default.mic == L"{opened}" && was_default.by_id, "the device opened as default, though the default may have changed");
+}
+
 int wmain(int argc, wchar_t** argv) {
     dir = start(argc, argv);
     folder(L"profile");
@@ -374,5 +390,6 @@ int wmain(int argc, wchar_t** argv) {
     queue_and_shuffle();
     m3u();
     tags();
+    recording_decisions();
     return finish("core");
 }

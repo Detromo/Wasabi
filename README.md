@@ -3,7 +3,8 @@
 Voice recorder and small music player in one retro window, with five skins. Records to WAV files named by date and time; plays WAV, MP3, FLAC, OGG, M4A/AAC, WMA and AIFF. It is one small Windows program, with its source in [native/](native).
 
 - **REC** starts recording and saves when pressed again. Pause works too; the clock leaves pauses out.
-- While recording, the taskbar says PAUSED when paused and MUTED when the microphone is muted in Windows; the window says to click **MUTE**. If a recording fails, the window comes to the front without taking your typing and says why until you click it or press a key in it.
+- While recording, the taskbar says PAUSED when paused and MUTED when the microphone is muted in Windows; the window says to click **MUTE**. If a recording fails, the window comes to the front without taking your typing and says why until you click it or press a key in it. Until then Ctrl+Alt+R only brings the window up again; it does not start a new recording.
+- MUTED, **GAIN** and **MUTE** are about the microphone being recorded, even if you choose another one or Windows changes its default meanwhile. A choice made while recording is used from the next recording.
 - **PL** opens the playlist: the recordings folder, or any folder you browse to.
 - Right-click the main window to choose the microphone. The CLIP light means the sound was too loud; click it to reset.
 - **GAIN** is the microphone level in Windows (the same one as in Settings > Sound); click the percentage to mute. While you talk normally, the MIC bar should reach about two thirds or more without lighting CLIP. If it stays low at 100%, the microphone itself is weak or blocked.

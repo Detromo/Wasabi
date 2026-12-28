@@ -244,11 +244,13 @@ template <class T> struct Com {
 
 constexpr PROPERTYKEY FRIENDLY_NAME = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14};
 
-// The microphone with this name, or the Windows default.
-static bool find_mic(const Str& name, Com<IMMDevice>& mic) {
+// The microphone with this id, or with this name, or the Windows default.
+static bool find_mic(const MicTarget& target, Com<IMMDevice>& mic) {
+    const Str& name = target.mic;
     Com<IMMDeviceEnumerator> devices;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
                                 reinterpret_cast<void**>(devices.put())))) return false;
+    if (target.by_id) return SUCCEEDED(devices->GetDevice(name.c_str(), mic.put()));
     Com<IMMDeviceCollection> active;
     UINT count = 0;
     if (!name.empty() && SUCCEEDED(devices->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, active.put())))
@@ -266,7 +268,7 @@ static bool find_mic(const Str& name, Com<IMMDevice>& mic) {
 }
 
 struct Request {  // -1: leave as it is
-    Str mic;
+    MicTarget mic;
     int level = -1, muted = -1;
 };
 
@@ -333,10 +335,10 @@ MicLevel::~MicLevel() {
     if (ended) delete me;
 }
 
-void MicLevel::ask(const Str& mic, int level, int muted) {
+void MicLevel::ask(const MicTarget& mic, int level, int muted) {
     AcquireSRWLockExclusive(&me->lock);
     // A slider sends many; only the last level and the last mute count. Reading again does not drop a waiting change.
-    if (!me->waiting || me->next.mic != mic) me->next = {mic, -1, -1};
+    if (!me->waiting || me->next.mic.mic != mic.mic || me->next.mic.by_id != mic.by_id) me->next = {mic, -1, -1};
     if (level >= 0) me->next.level = level;
     if (muted >= 0) me->next.muted = muted;
     me->waiting = true;

@@ -71,6 +71,7 @@ public:
     void pause(bool);
     bool paused() const, stuck() const;
     Str path() const, take_note(), error() const;  // path is empty until sound arrives
+    Str mic_id() const;              // Windows' id of the microphone being recorded; empty until it is open
     double seconds() const;          // written, without pauses
     int take_peak();                 // 0..32767 since the last call
     int samples(float* mono, int count) const;

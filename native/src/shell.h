@@ -32,11 +32,16 @@ bool send_to_first(const wchar_t* window_class, const std::vector<Str>& paths, b
 bool received_files(long long lparam, std::vector<Str>& paths, bool* add = nullptr);  // for WM_COPYDATA; false if it is not ours or damaged
 std::vector<Str> command_line_files();                  // absolute paths
 
+struct MicTarget {
+    Str mic;             // a name, or empty for the Windows default
+    bool by_id = false;  // mic is a device id instead: that one or none
+};
+
 class MicLevel {  // the microphone's level and mute in Windows; calls are made on its own sleeping thread
 public:
     explicit MicLevel(void* window);
     ~MicLevel();
-    void ask(const Str& mic, int level = -1, int muted = -1);  // change what is given, then read both; last one wins
+    void ask(const MicTarget&, int level = -1, int muted = -1);  // change what is given, then read both; last one wins
     int level() const;   // 0..100, -1 unknown
     bool muted() const;
 private:

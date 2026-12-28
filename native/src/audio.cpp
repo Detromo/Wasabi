@@ -1625,7 +1625,7 @@ struct Tape final : Shared {
     HWND window;
     Str folder, mic;
     // under the lock
-    Str path, note, error;
+    Str path, note, error, id;  // id: of the microphone as opened
     bool paused = false;
     long long frames = 0;
     int peak = 0;
@@ -1775,6 +1775,12 @@ struct Tape final : Shared {
         if (FAILED(all_devices(all)) || !pick_device(all.p, eCapture, mic, device, missing)) return false;
         if (FAILED(open_client(device.p, 1, 16, 1000, client)) ||
             FAILED(client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void**>(&capture))) || FAILED(client->Start())) return false;
+        wchar_t* text = nullptr;
+        if (SUCCEEDED(device->GetId(&text))) {
+            Guard g(lock);
+            id = text;
+        }
+        CoTaskMemFree(text);
         if (missing) say(note, L"Using the default microphone; not found: " + mic);
         return true;
     }
@@ -1832,6 +1838,11 @@ bool Recorder::stuck() const {
 Str Recorder::path() const {
     Guard g(me->t->lock);
     return me->t->path;
+}
+
+Str Recorder::mic_id() const {
+    Guard g(me->t->lock);
+    return me->t->id;
 }
 
 Str Recorder::take_note() {

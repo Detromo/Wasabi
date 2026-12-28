@@ -307,7 +307,7 @@ void App::draw_meter(HDC dc) {
     };
     light(s.clip, clipped, L"CLIP", RGB(0x3a, 0x12, 0x14), s.unlit_clip, 8);
     int gain = mic->level();
-    light(s.mute, mic->muted(), mic->muted() ? L"MUTE" : gain < 0 ? L"--" : std::to_wstring(gain) + L"%", RGB(0x2c, 0x2f, 0x38), WHITE, 9);
+    light(s.mute, mic_muted(), mic_muted() ? L"MUTE" : gain < 0 ? L"--" : std::to_wstring(gain) + L"%", RGB(0x2c, 0x2f, 0x38), WHITE, 9);
 }
 
 void App::draw_seek(HDC dc) {

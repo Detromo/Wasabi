@@ -14,6 +14,13 @@ enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Cli
 struct Spotted { On on = On::Nothing; int i = 0; };
 constexpr int EDIT_TIME = -100, EDIT_PRESET = -101;  // App::edit_what, besides levels and tracks
 
+// The record hotkey from any program starts and stops, but does not wipe away a failure nobody has seen yet
+inline bool hotkey_may_record(const Str& problem) { return problem.empty(); }
+// Whose level and mute to show and change: the microphone being recorded, if there is one, else the chosen one
+inline MicTarget watched_mic(const Str& recording_id, const Str& chosen) {
+    return recording_id.empty() ? MicTarget{chosen} : MicTarget{recording_id, true};
+}
+
 struct App {
     HWND window{};
     HINSTANCE instance{};
@@ -135,6 +142,7 @@ struct App {
     void set_speed(int delta);
     void mute();
     int volume_before = 70;
+    void ask_mic(int level = -1, int muted = -1);
     bool mic_muted() const { return mic->level() >= 0 && mic->muted(); }
     bool live() const { return recorder ? !recorder->paused() : playing && !player->paused(); }
     double position() const { return playing ? player->seconds() : cursor; }
