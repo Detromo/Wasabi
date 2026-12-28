@@ -1758,6 +1758,7 @@ struct Tape : Shared {  // the tests replace the device and the clock
     static constexpr long long PATIENCE = Quiet::SECOND * 3 / 2;  // for a disk that fails
     long long failing = 0;  // saving has not worked since then; 0: it works
     DWORD why = 0;          // Windows' reason for that
+    bool unsaved = false;   // under the lock: the last save left sound waiting
 
     ~Tape() override { CloseHandle(closed); }
     void choose(const Str& microphone, const RecordOptions& options) {  // before launch()
@@ -1809,23 +1810,30 @@ struct Tape : Shared {  // the tests replace the device and the clock
         if (file.write(waiting.data(), int(waiting.size())) && (write_header() || write_header())) {
             waiting.clear();
             failing = 0;
+            keeping(false);
             return true;
         }
         why = GetLastError();
         file.cut(before);
         if (!failing) failing = now();
-        if (why != ERROR_FILE_TOO_LARGE && now() - failing < PATIENCE) return true;
+        const bool again = why != ERROR_FILE_TOO_LARGE && now() - failing < PATIENCE;
+        keeping(again);
+        if (again) return true;
         waiting.clear();
         failing = 0;
         SetLastError(why);
         return false;
+    }
+    void keeping(bool on) {
+        Guard g(lock);
+        unsaved = on;
     }
     bool save_all() {  // at the end, when no later call will come
         for (int tries = 0;; tries++) {
             if (!save()) return false;
             if (!failing) return true;
             if (tries == 15) return SetLastError(why), false;
-            Sleep(100);
+            nap(100);
         }
     }
     bool take(const short* data, int n) {  // n frames; null: silence
@@ -1851,25 +1859,54 @@ struct Tape : Shared {  // the tests replace the device and the clock
         return true;
     }
     virtual long long now() { return ticks(); }
+    virtual void nap(DWORD ms) { WaitForSingleObject(wake, ms); }  // until woken
+    virtual bool out_of_patience(ULONGLONG until) { return give_up(until); }
+    virtual bool remove_file(const Str& name) { return DeleteFileW(name.c_str()); }
+    virtual bool done_within(DWORD ms) { return WaitForSingleObject(closed, ms) == WAIT_OBJECT_0; }
+    void shut() {  // for the owner: stop, and wait at most 5 s for the file
+        finish(0);
+        for (int i = 0; i < 20 && thread && !done_within(250); i++) {
+            Guard g(lock);
+            if ((!since || unsaved) && i < 19) continue;
+            file.close();  // Windows audio hangs, but what was recorded is safe
+            if (error.empty()) error = L"Windows audio is not responding";
+            break;
+        }
+    }
     // After a failure before anything was saved: the file, made by this recording, is removed if it holds no sound.
     void discard_empty() {
         LARGE_INTEGER size{};
+        Str name;
+        bool bare;
+        {
+            Guard g(lock);
+            if (path.empty() || file.file == INVALID_HANDLE_VALUE || file.bytes) return;
+            bare = GetFileSizeEx(file.file, &size) && size.QuadPart <= 44;
+            file.close();
+            name = path;
+            if (bare) path.clear();  // not to be given out while it is being deleted
+        }
+        const bool removed = bare && remove_file(name);  // outside the lock: a drive that is away answers slowly
         Guard g(lock);
-        if (path.empty() || file.file == INVALID_HANDLE_VALUE || file.bytes) return;
-        const bool bare = GetFileSizeEx(file.file, &size) && size.QuadPart <= 44;
-        file.close();
-        if (bare && DeleteFileW(path.c_str())) path.clear();
-        else error += L". The unfinished file is left: " + path.substr(path.find_last_of(L'\\') + 1);
+        if (removed) return;
+        path = name;
+        error += L". The unfinished file is left: " + name.substr(name.find_last_of(L'\\') + 1);
     }
-    virtual ULONGLONG uptime() { return GetTickCount64(); }  // ms, for a microphone that gives nothing
+    virtual ULONGLONG uptime() { return GetTickCount64(); }  // ms, for how long a device has been silent or gone
     // May the default speaker take the place of a named one that is missing? Not once the named one was being recorded.
     bool stand_in() const { return opened.empty() || follows; }
+    const wchar_t* gone() const {  // why there is no device
+        if (playing) return path.empty() ? L"no speaker to record from" : L"the speaker stopped responding";
+        return path.empty() ? L"no microphone. See Settings > Privacy" : L"the microphone stopped responding";
+    }
     void run() override {
         ComThread com;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         Com<IAudioClient> client;
         Com<IAudioCaptureClient> capture;
-        ULONGLONG until = GetTickCount64() + 1500, last = 0;
+        ULONGLONG until = uptime() + 1500, last = 0, began = 0;  // began: the device was opened
+        bool heard = false;                                      // a packet came from it
+        bool first = true;                                       // no device was opened yet
         long long synced = now(), looked = synced, arrived = synced, flushing = 0;  // arrived: the last packet
         Quiet quiet{rate};
         bool lost = false, resting = false;
@@ -1903,24 +1940,25 @@ struct Tape : Shared {  // the tests replace the device and the clock
                 if (quit) break;  // the owner may have closed the file
                 if (!ok) {
                     capture.drop(), client.drop();
-                    if (give_up(until)) {
-                        say(error, playing ? path.empty() ? L"no speaker to record from" : L"the speaker stopped responding"
-                                           : path.empty() ? L"no microphone. See Settings > Privacy" : L"the microphone stopped responding");
+                    if (out_of_patience(until)) {
+                        say(error, gone());
                         break;
                     }
-                    WaitForSingleObject(wake, 300);
+                    nap(300);
                     continue;
                 }
                 {
                     Guard g(lock);
                     since = 0;
                 }
-                last = uptime();
+                last = began = uptime(), heard = false;
+                // It is there. Some, as Bluetooth headsets, take longer than the start allows to give their first sound
+                if (first) first = false, until = began + 10000;
                 quiet.start(arrived = now());
                 if (lost && frames && note.empty())
                     say(note, playing ? L"The speaker changed or dropped out; still recording" : L"The microphone dropped out for a moment; still recording");
             }
-            WaitForSingleObject(wake, 50);
+            nap(50);
             ending = quit;  // what was heard until now still belongs to the recording
             UINT32 n = 0;
             HRESULT r;
@@ -1930,7 +1968,7 @@ struct Tape : Shared {  // the tests replace the device and the clock
                 DWORD flags;
                 UINT64 stamp = 0;
                 if (FAILED(r = capture->GetBuffer(&data, &n, &flags, nullptr, &stamp))) break;
-                last = uptime();
+                last = uptime(), heard = true;
                 arrived = now();
                 if (!resting && !full) {
                     long long at = static_cast<long long>(stamp);
@@ -1963,12 +2001,21 @@ struct Tape : Shared {  // the tests replace the device and the clock
                     say(error, system_text(GetLastError()));
                     break;
                 }
+                // Only a device that worked gets the 10 s anew: one that fails as soon as it is opened would otherwise
+                // be opened for ever. A speaker may rightly give nothing, a microphone may not.
+                const bool worked = heard || (playing && uptime() - began >= 1000);
+                if (worked) until = uptime() + 10000;
+                else if (out_of_patience(until)) {
+                    say(error, gone());
+                    break;
+                }
                 {
                     Guard g(lock);
                     since = GetTickCount64();  // letting go of it can hang too
                 }
                 capture.drop(), client.drop();
-                lost = true, until = GetTickCount64() + 10000;
+                lost = true;
+                if (!worked && !ending) nap(300);
                 continue;
             }
             if (now() - synced > 5 * Quiet::SECOND && file.file != INVALID_HANDLE_VALUE) {
@@ -2055,14 +2102,7 @@ Str Recorder::stop() {
     Tape& t = *me->t;
     if (!me->stopped) {
         me->stopped = true;
-        t.finish(0);
-        for (int i = 0; i < 20 && t.thread && WaitForSingleObject(t.closed, 250) != WAIT_OBJECT_0; i++) {
-            Guard g(t.lock);
-            if (!t.since && i < 19) continue;
-            t.file.close();  // Windows audio hangs, but what was recorded is safe
-            t.error = L"Windows audio is not responding";
-            break;
-        }
+        t.shut();
     }
     return path();
 }

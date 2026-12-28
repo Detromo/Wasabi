@@ -1,5 +1,5 @@
 // run.ps1: fast links aac flac_write level miniaudio opus
-// The recording options: stereo, 48 kHz and "what is playing". Usage: record_test.exe <temp folder>
+// The recording options: stereo, 48 kHz and "what is playing". Usage: record_test.exe <temp folder> <samples folder>
 // It includes audio.cpp and feeds Tape by hand, or runs its loop with a stand-in for the device and the clock. No
 // Recorder, Player or MicLevel is made and Tape::open is never the real one, so no sound device is opened.
 #include "../src/audio.cpp"
@@ -118,7 +118,19 @@ struct Clocked : Tape {
     long long clock = 100 * Quiet::SECOND;
     int header_fails = 0;             // how many more times the header cannot be written
     std::function<DWORD()> flushes;   // Windows' error for a flush; 0 or unset: the real one
+    ULONGLONG ms = 0;                 // how long the device has been given: moves only as the loop waits
+    int removals = 0, unlocked = 0;   // files removed; how many of those with the lock free
+    int unnamed = 0;                  // and how many with the path already taken back
+    int rests = 0;                    // waits before a device that does not work is opened again
     long long now() override { return clock; }
+    ULONGLONG uptime() override { return ms; }
+    void nap(DWORD time) override { ms += time, rests += time == 300; }  // no test waits
+    bool out_of_patience(ULONGLONG until) override { return ms > until; }
+    bool remove_file(const Str& name) override {
+        removals++, unnamed += path.empty();
+        if (TryAcquireSRWLockExclusive(&lock)) unlocked++, ReleaseSRWLockExclusive(&lock);
+        return Tape::remove_file(name);
+    }
     bool write_header() override {
         if (header_fails) return header_fails--, SetLastError(ERROR_WRITE_FAULT), false;
         return Tape::write_header();
@@ -378,12 +390,13 @@ struct FakeCapture final : IAudioCaptureClient {
     bool fresh = true;
     int channels = 2;
     std::function<void()> done;
+    HRESULT after = S_OK;  // what every look gives once the script is over
     ULONG __stdcall AddRef() override { return 1; }
     ULONG __stdcall Release() override { return 1; }
     HRESULT __stdcall QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
     HRESULT __stdcall GetNextPacketSize(UINT32* n) override {
         *n = 0;
-        if (turn >= turns.size()) return done(), S_OK;
+        if (turn >= turns.size()) return done(), after;
         Turn& t = turns[turn];
         if (fresh && t.before) t.before();
         fresh = false;
@@ -426,8 +439,22 @@ struct FakeTape final : Clocked {
     int opens = 0;
     int refuse = 0;  // how often opening it again fails
     bool other_default = false;
+    HANDLE opening = nullptr, go_on = nullptr;  // set: opening it again hangs until go_on
+    int waits = 0;                              // of shut() for the file
+    Str hang_error;                             // an error that is there already while it hangs
+    ULONGLONG open_takes = 0;                   // ms
+    bool absent = false;                        // it cannot be opened at all
     bool open(Com<IAudioClient>& client, Com<IAudioCaptureClient>& capture) override {
+        ms += open_takes;
+        if (absent) return opens++, false;
         if (opens++) {
+            if (opening) {
+                if (!hang_error.empty()) error = hang_error;
+                SetEvent(opening);
+                WaitForSingleObject(go_on, 10000);
+                header_fails = 0;  // the disk works again
+                return false;
+            }
             if (refuse) return refuse--, false;
             other_default = false;
         }
@@ -435,7 +462,12 @@ struct FakeTape final : Clocked {
         return true;
     }
     bool moved() override { return other_default; }
-    ULONGLONG uptime() override { return 0; }  // a slow PC must not look like a microphone that stopped
+    bool done_within(DWORD time) override {
+        if (!opening) return Tape::done_within(time);
+        if (!waits++) return false;  // shut() looks once at what it may close, then the device answers
+        SetEvent(go_on);
+        return Tape::done_within(10000);
+    }
 };
 
 static FakeTape* fake(const wchar_t* name, const Format& f, bool playing) {
@@ -526,11 +558,11 @@ static void playing_loop() {
 
     // It does not come back: after 10 s the recording ends, saved
     t = fake(L"gone", f, true);
-    t->capture_.turns = {{[t] { t->clock = at_ms(100); }, {{at_ms(0), a}}}, {nullptr, {}, AUDCLNT_E_DEVICE_INVALIDATED}};
+    ULONGLONG lost = 0;
+    t->capture_.turns = {{[t] { t->clock = at_ms(100); }, {{at_ms(0), a}}}, {[t, &lost] { lost = t->ms; }, {}, AUDCLNT_E_DEVICE_INVALIDATED}};
     t->refuse = 1000000;
-    const ULONGLONG began = GetTickCount64();
     const std::string kept = run_and_read(t);
-    CHECK(t->error == L"the speaker stopped responding" && GetTickCount64() - began >= 10000, "a clear error after 10 s of trying");
+    CHECK(t->error == L"the speaker stopped responding" && t->ms - lost >= 10000 && t->ms - lost < 12000, "a clear error after 10 s of trying");
     CHECK(kept == plain_wav(f, a) && t->opens > 3, "what was recorded until then to be saved");
     t->release();
 }
@@ -652,6 +684,8 @@ static void nothing_saved() {
     WIN32_FIND_DATAW found;
     HANDLE search = FindFirstFileW((folder + L"\\*.wav").c_str(), &found);
     CHECK(search == INVALID_HANDLE_VALUE && t->path.empty(), "the file without sound to be removed, and no path given");
+    CHECK(t->removals == 1 && t->unlocked == 1, "the lock to be free while the file is deleted: a drive that is away is slow");
+    CHECK(t->unnamed == 1, "no path to be given out for a file that is being deleted");
     if (search != INVALID_HANDLE_VALUE) FindClose(search);
     t->release();
 
@@ -678,6 +712,117 @@ static void nothing_saved() {
     c->discard_empty();
     CHECK(exists(c->path) && c->error == L"reason", "a recording with sound in it never to be removed");
     c->release();
+}
+
+// A microphone that gives nothing for a second is opened again, and the recording goes on
+static void lost_microphone() {
+    const Format f = FORMATS[0];
+    const std::vector<short> a = heard_from(0, 4410), b = heard_from(21, 4410);
+    FakeTape* t = fake(L"mic back", f, false);
+    t->capture_.turns = {{nullptr, {{at_ms(0), a}}}, {[t] { t->ms += 1100; }, {}}, {nullptr, {{at_ms(100), b}}}};
+    std::vector<short> both = a;
+    add(both, b);
+    CHECK(run_and_read(t) == plain_wav(f, both), "a lost microphone to be opened again, into the same file");
+    CHECK(t->opens == 2 && t->error.empty() && t->note == L"The microphone dropped out for a moment; still recording", "and a note to say so");
+    t->release();
+
+    t = fake(L"mic gone", f, false);
+    ULONGLONG lost = 0;
+    t->capture_.turns = {{nullptr, {{at_ms(0), a}}}, {[t, &lost] { t->ms += 1100, lost = t->ms; }, {}}};
+    t->refuse = 1000000;
+    const std::string disk = run_and_read(t);
+    CHECK(t->error == L"the microphone stopped responding" && t->ms - lost >= 10000, "a clear error when it does not come back");
+    CHECK(disk == plain_wav(f, a), "what was recorded until then to be saved");
+    t->release();
+}
+
+// A device that opens and then fails at once, or gives nothing: it is not opened for ever
+static void useless_devices() {
+    const std::vector<short> a = heard_from(0, 8820);
+    struct Case { const wchar_t* name; const char* what; bool playing, recorded; const wchar_t* error; };
+    for (const Case& k : {Case{L"fails at once", "a speaker that fails at once", true, true, L"the speaker stopped responding"},
+                          Case{L"never works", "a speaker that never works", true, false, L"no speaker to record from"},
+                          Case{L"silent mic", "a microphone that gives nothing", false, true, L"the microphone stopped responding"}}) {
+        const Format f = FORMATS[k.playing ? 1 : 0];
+        FakeTape* t = fake(k.name, f, k.playing);
+        if (k.recorded) t->capture_.turns = {{[t] { t->clock = at_ms(100); }, {{at_ms(0), a}}}};
+        t->capture_.after = k.playing ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
+        t->capture_.done = [t] { if (t->opens > 1000) t->quit = true; };  // so that a failure ends
+        const std::string disk = run_and_read(t);
+        expect(t->error == k.error && t->opens > 1 && t->opens < 1000, k.what, "to end the recording with an error", __LINE__);
+        expect(disk == (k.recorded ? plain_wav(f, a) : std::string()), k.what, "what was recorded to be saved", __LINE__);
+        expect(t->ms >= 10000 && t->ms < 12000, k.what, "10 s to be given to a device that opens", __LINE__);
+        t->release();
+    }
+
+    // One that works each time is opened again, however often: a second without a failure, or a packet
+    for (bool packet : {false, true}) {
+        const Format f = FORMATS[1];
+        FakeTape* t = fake(packet ? L"gives each time" : L"works each time", f, true);
+        for (int i = 0; i < 12; i++)
+            t->capture_.turns.push_back({[t, packet] { t->ms += packet ? 10 : 1100; },
+                                         packet ? std::vector<Packet>{{at_ms(0), a}} : std::vector<Packet>(), AUDCLNT_E_DEVICE_INVALIDATED});
+        run_and_read(t);
+        expect(t->error.empty() && t->opens == 13, packet ? "a speaker that gives sound each time" : "a speaker that works a second each time",
+               "to be opened again every time", __LINE__);
+        t->release();
+    }
+}
+
+// How long a device is given at the start, and stopping while one is failing
+static void starting() {
+    const Format f = FORMATS[0];
+    const std::vector<short> a = heard_from(0, 4410);
+    // As a Bluetooth headset: slow to open, and more than a second before the first sound
+    FakeTape* t = fake(L"slow start", f, false);
+    t->open_takes = 500;
+    t->capture_.turns = {{[t] { t->ms += 1100; }, {}}, {nullptr, {{at_ms(0), a}}}};
+    CHECK(run_and_read(t) == plain_wav(f, a) && t->error.empty() && t->opens == 2, "a microphone that is slow to start to be recorded");
+    t->release();
+
+    t = fake(L"absent", f, false);
+    t->absent = true;
+    t->capture_.done = [t] { if (t->opens > 1000) t->quit = true; };
+    run_and_read(t);
+    CHECK(t->error == L"no microphone. See Settings > Privacy" && t->ms >= 1500 && t->ms < 2500,
+          "a microphone that cannot be opened to be given up after 1.5 s");
+    t->release();
+
+    t = fake(L"stop failing", f, false);
+    t->capture_.turns = {{[t] { t->quit = true; }, {}}, {nullptr, {}, AUDCLNT_E_DEVICE_INVALIDATED}};
+    run_and_read(t);
+    CHECK(t->capture_.turn == 2 && t->rests == 0 && t->error.empty(), "stop not to wait for a device that does not work");
+    t->release();
+}
+
+// Stopping while a lost device is being opened again and that hangs
+static void stop_while_opening() {
+    const Format f = FORMATS[0];
+    const std::vector<short> a = heard_from(0, 22050), b = heard_from(5, 22050);
+    for (int how : {0, 1, 2}) {  // sound waits to be saved; none does; none does and there is an error already
+        const bool unsaved = how == 0;
+        Watch watch("stopping while the device is opened again");
+        FakeTape* t = fake(unsaved ? L"stop unsaved" : how == 1 ? L"stop saved" : L"stop failed", f, false);
+        if (how == 2) t->hang_error = L"the reason";
+        t->opening = CreateEventW(nullptr, TRUE, FALSE, nullptr), t->go_on = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        t->capture_.turns = {{nullptr, {{at_ms(0), a}}},
+                             {[t, unsaved] { t->header_fails = unsaved ? 1000000 : 0; }, {{at_ms(500), b}}, AUDCLNT_E_DEVICE_INVALIDATED}};
+        t->launch();
+        CHECK(WaitForSingleObject(t->opening, 10000) == WAIT_OBJECT_0, "the device to be opened again");
+        t->shut();
+        const Str error = t->error;
+        const int waits = t->waits;
+        SetEvent(t->go_on);
+        WaitForSingleObject(t->thread, 10000);
+        std::vector<short> both = a;
+        add(both, b);
+        CHECK(get(t->path) == plain_wav(f, both), "nothing to be lost by stopping");
+        if (unsaved) CHECK(error.empty() && waits > 1, "stop to wait for the file while sound is still waiting to be saved");
+        else if (how == 1) CHECK(error == L"Windows audio is not responding" && waits == 1, "stop not to wait for a hanging device otherwise");
+        else CHECK(error == L"the reason" && waits == 1, "stop not to replace an error that is there");
+        CloseHandle(t->opening), CloseHandle(t->go_on);
+        t->release();
+    }
 }
 
 // Media Foundation's reader must not pass for whole what could not all be read
@@ -835,6 +980,10 @@ int wmain(int argc, wchar_t** argv) {
     late_and_odd_packets();
     save_failures();
     nothing_saved();
+    lost_microphone();
+    useless_devices();
+    starting();
+    stop_while_opening();
     unread_file(argv[2]);
     clips_and_waves();
     huge_numbers();
