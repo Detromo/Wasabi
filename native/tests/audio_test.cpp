@@ -404,21 +404,67 @@ static int files_like(const Str& pattern) {
 }
 
 // A clip of a file that can only partly be read must not pass for saved.
-static void broken_clips(const Str& path) {
+struct Cut { double start, end; bool remove, boost; const char* what; };
+
+static void broken_clips(const Str& path, const char* damage, std::initializer_list<Cut> cuts) {
     const std::string original = get(path);
     const int before = files_like(dir + L"\\*");
-    struct Cut { double start, end; bool remove, boost; const char* what; };
-    for (const Cut& c : {Cut{1.5, 2, true, false, "cutting a part out"}, Cut{1.5, 2, true, true, "cutting a part out, boosted"},
-                         Cut{0.5, 2.9, false, false, "a clip"}, Cut{2.5, 2.9, false, true, "a boosted clip past the damage"}}) {
-        Watch watch(std::string("damaged frame length: ") + c.what);
+    char text[200];
+    for (const Cut& c : cuts) {
+        Watch watch(std::string(damage) + ": " + c.what);
         Str error, saved = save_clip(path, c.start, c.end, c.remove, c.boost, error);
-        char text[200];
-        snprintf(text, sizeof text, "%s: an error that part of the file cannot be read", c.what);
+        snprintf(text, sizeof text, "%s, %s: an error that part of the file cannot be read", damage, c.what);
         that(saved.empty() && error == L"part of the file cannot be read", text, __FILE__, __LINE__);
         if (!saved.empty()) DeleteFileW(saved.c_str());
     }
-    CHECK(files_like(dir + L"\\*") == before, "no clip and no unfinished file to be left behind");
-    CHECK(get(path) == original, "the damaged original to stay byte for byte the same");
+    snprintf(text, sizeof text, "%s: no clip and no unfinished file to be left behind", damage);
+    that(files_like(dir + L"\\*") == before, text, __FILE__, __LINE__);
+    snprintf(text, sizeof text, "%s: the damaged original to stay byte for byte the same", damage);
+    that(get(path) == original, text, __FILE__, __LINE__);
+}
+
+// A header that states less than there is: the file plays to the end, but a jump past the stated end is refused.
+static void short_header(const Str& good) {
+    std::string bad = get(good);
+    const size_t at = bad.find("mvhd");  // the length of the whole movie; version 1 has 64-bit times
+    const bool known = at != std::string::npos && at + 36 <= bad.size() && bad[at + 4] == 1;
+    CHECK(known, "the fragmented MP4 to state its length as Windows writes it");
+    if (!known) return;
+    bad.replace(at + 28, 8, be(0, 4) + bad.substr(at + 24, 4));  // as many units as one second has
+    Str path = dir + L"\\short header.mp4";
+    put(path, bad);
+    {
+        Watch watch("fragmented MP4 whose header states too little");
+        auto file = Decoder::open(path, 2);
+        CHECK(file && decode_all(*file).size() / 2 >= size_t(TONE), "a file whose header states too little to play fully");
+    }
+    broken_clips(path, "header states too little",
+                 {{1.5, 2, true, false, "cutting a part out"}, {1.5, 2, true, true, "cutting a part out, boosted"},
+                  {2.5, 2.9, false, false, "a clip past the stated end"}});
+}
+
+// A file that has lost its end: a jump into what is missing is refused.
+static void lost_end(const Str& good) {
+    const std::string whole = get(good);
+    Str path = dir + L"\\lost end.wma";
+    put(path, whole.substr(0, whole.size() * 2 / 5));
+    broken_clips(path, "WMA without its end",
+                 {{2.5, 2.9, true, false, "cutting a part out"}, {2.5, 2.9, true, true, "cutting a part out, boosted"}});
+
+    put(path, whole);
+    Watch watch("WMA that loses its end while open");
+    auto file = Decoder::open(path, 2);
+    CHECK(bool(file), "the whole WMA to open");
+    if (!file) return;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER to{};
+    to.QuadPart = static_cast<long long>(whole.size() / 2);
+    const bool cut = h != INVALID_HANDLE_VALUE && SetFilePointerEx(h, to, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    CHECK(cut, "the test to be able to cut the open file short");
+    float piece[2048];
+    file->seek(120000);
+    CHECK(file->read(piece, 1024) == 0 && file->broken(), "a refused jump before the end to count as damage");
 }
 
 // Playing must not go on into the next file as if this one had ended: the player then says that it cannot be read.
@@ -449,7 +495,9 @@ static void damaged_length(const Str& good) {
     put(path, bad);
     // Above normal, as the player is: a call is then given up sooner, so that this does not take long
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    broken_clips(path);
+    broken_clips(path, "damaged frame length",
+                 {{1.5, 2, true, false, "cutting a part out"}, {1.5, 2, true, true, "cutting a part out, boosted"},
+                  {0.5, 2.9, false, false, "a clip"}, {2.5, 2.9, false, true, "a boosted clip past the damage"}});
     broken_play(path, good);
     Watch watch("fragmented MP4 with a damaged frame length");
     auto file = Decoder::open(path, 2);
@@ -594,9 +642,10 @@ static void healthy(const Str& path, const char* what) {
     Str error;
     auto file = Decoder::open(path, 2);
     if (!file) return;
-    decode_all(*file);
+    const long long count = static_cast<long long>(decode_all(*file).size() / 2);
     float piece[2048];
-    file->seek(1000000000), file->read(piece, 1024);
+    for (long long at : {count - 1, count, count + 1, count + 100, count + 9000, count + 100000, 1000000000ll})
+        file->seek(at), file->read(piece, 1024);
     char text[200];
     snprintf(text, sizeof text, "%s: the end of the file, or a jump past it, not to count as damage", what);
     that(!file->broken(), text, __FILE__, __LINE__);
@@ -639,8 +688,9 @@ static void made_formats(const Str& folder) {
         if (made != Made::yes) continue;
         format(path, w.what, TONE, w.allowed, 2, w.any_start);
         healthy(path, w.what);
+        if (w.codec == MFAudioFormat_WMAudioV8) lost_end(path);
         damaged(path, w.what);
-        if (w.container == &FRAGMENTED_MP4) moved_index(path), damaged_index(path), damaged_length(path);
+        if (w.container == &FRAGMENTED_MP4) moved_index(path), damaged_index(path), damaged_length(path), short_header(path);
     }
     if (com) CoUninitialize();
 }

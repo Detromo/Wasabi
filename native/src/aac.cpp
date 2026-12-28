@@ -653,6 +653,8 @@ struct Other final : Base {  // Media Foundation's own reader
             place = to;
             if (!ask([time](Source& s) { s.result = s.reader->SetCurrentPosition(GUID_NULL, time); })) return true;
             ended = FAILED(source->result);  // past the end
+            // Refused before the end that the headers give: what follows cannot be read
+            if (ended && to < (total >= 0 ? skip + total : llround(plan.seconds * rate))) broken = true;
             if (!next(&at)) return true;
             if (!plan.mp4) at = (at + 255) / 256 * 256;  // its times are cut to whole ms; its blocks are 256 frames or a multiple
             // The index at the end of a file in fragments, as Windows writes it, can be a frame early

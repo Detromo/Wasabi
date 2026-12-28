@@ -156,7 +156,7 @@ try {
     foreach ($name in $programs.Keys) {
         New-Item -ItemType Directory -Force "$data\$name\profile" | Out-Null
         $env:USERPROFILE = "$data\$name\profile"
-        if (-not (Test-Program $name "$out\$name.exe" @("$data\$name", "$PSScriptRoot\samples") 60)) { $failed += $name }
+        if (-not (Test-Program $name "$out\$name.exe" @("$data\$name", "$PSScriptRoot\samples") 120)) { $failed += $name }
     }
 } finally {
     $note = "$data\not-checked.txt"
