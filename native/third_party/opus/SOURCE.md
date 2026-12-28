@@ -1,0 +1,145 @@
+# libopus, decoder only
+
+- Version: 1.6.1
+- Source: https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+- Release page: https://opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html
+- SHA-256 of the tar: `6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1`
+- License: BSD-3-Clause, in [COPYING](COPYING)
+
+The files are copied unchanged, in the folders they have in the tar. They are what the decoder and the multistream decoder
+need: the C files the linker asks for, and the headers those include. No encoder-only file, no `dnn`, no QEXT.
+To update, take the same kind of list from the new tar and replace these folders.
+
+## Build settings
+
+[opus.ps1](../../opus.ps1) makes `build/opus/libopus.a`: float decoder, `-Os -ffunction-sections -fdata-sections`, no LTO.
+
+- `OPUS_BUILD`, `VAR_ARRAYS`, `HAVE_LRINT`, `HAVE_LRINTF`, `HAVE_STDINT_H`, `PACKAGE_VERSION="1.6.1"`
+- `ENABLE_HARDENING`, `_FORTIFY_SOURCE=2`: safety checks that upstream's own build turns on by default
+- `OPUS_X86_MAY_HAVE_SSE`, `OPUS_X86_PRESUME_SSE`, `OPUS_X86_MAY_HAVE_SSE2`, `OPUS_X86_PRESUME_SSE2`
+- Include folders: `include`, `celt`, `silk`, `silk/float`, `src`
+- No processor detection at run time, so no SSE4.1 or AVX2 code
+
+## Files
+
+- celt/_kiss_fft_guts.h
+- celt/arch.h
+- celt/bands.c
+- celt/bands.h
+- celt/celt.c
+- celt/celt.h
+- celt/celt_decoder.c
+- celt/celt_lpc.c
+- celt/celt_lpc.h
+- celt/cpu_support.h
+- celt/cwrs.c
+- celt/cwrs.h
+- celt/ecintrin.h
+- celt/entcode.c
+- celt/entcode.h
+- celt/entdec.c
+- celt/entdec.h
+- celt/entenc.c
+- celt/entenc.h
+- celt/float_cast.h
+- celt/kiss_fft.c
+- celt/kiss_fft.h
+- celt/laplace.c
+- celt/laplace.h
+- celt/mathops.c
+- celt/mathops.h
+- celt/mdct.c
+- celt/mdct.h
+- celt/mfrngcod.h
+- celt/modes.c
+- celt/modes.h
+- celt/os_support.h
+- celt/pitch.c
+- celt/pitch.h
+- celt/quant_bands.c
+- celt/quant_bands.h
+- celt/rate.c
+- celt/rate.h
+- celt/stack_alloc.h
+- celt/static_modes_float.h
+- celt/vq.c
+- celt/vq.h
+- celt/x86/pitch_sse.c
+- celt/x86/pitch_sse.h
+- celt/x86/vq_sse.h
+- celt/x86/vq_sse2.c
+- celt/x86/x86cpu.h
+- include/opus.h
+- include/opus_custom.h
+- include/opus_defines.h
+- include/opus_multistream.h
+- include/opus_types.h
+- silk/API.h
+- silk/CNG.c
+- silk/Inlines.h
+- silk/LPC_analysis_filter.c
+- silk/LPC_fit.c
+- silk/LPC_inv_pred_gain.c
+- silk/MacroCount.h
+- silk/MacroDebug.h
+- silk/NLSF2A.c
+- silk/NLSF_decode.c
+- silk/NLSF_stabilize.c
+- silk/NLSF_unpack.c
+- silk/PLC.c
+- silk/PLC.h
+- silk/SigProc_FIX.h
+- silk/bwexpander.c
+- silk/bwexpander_32.c
+- silk/code_signs.c
+- silk/control.h
+- silk/debug.h
+- silk/dec_API.c
+- silk/decode_core.c
+- silk/decode_frame.c
+- silk/decode_indices.c
+- silk/decode_parameters.c
+- silk/decode_pitch.c
+- silk/decode_pulses.c
+- silk/decoder_set_fs.c
+- silk/define.h
+- silk/errors.h
+- silk/gain_quant.c
+- silk/init_decoder.c
+- silk/lin2log.c
+- silk/log2lin.c
+- silk/macros.h
+- silk/main.h
+- silk/pitch_est_defines.h
+- silk/pitch_est_tables.c
+- silk/resampler.c
+- silk/resampler_private.h
+- silk/resampler_private_AR2.c
+- silk/resampler_private_IIR_FIR.c
+- silk/resampler_private_down_FIR.c
+- silk/resampler_private_up2_HQ.c
+- silk/resampler_rom.c
+- silk/resampler_rom.h
+- silk/resampler_structs.h
+- silk/shell_coder.c
+- silk/sort.c
+- silk/stereo_MS_to_LR.c
+- silk/stereo_decode_pred.c
+- silk/structs.h
+- silk/sum_sqr_shift.c
+- silk/table_LSF_cos.c
+- silk/tables.h
+- silk/tables_LTP.c
+- silk/tables_NLSF_CB_NB_MB.c
+- silk/tables_NLSF_CB_WB.c
+- silk/tables_gain.c
+- silk/tables_other.c
+- silk/tables_pitch_lag.c
+- silk/tables_pulses_per_block.c
+- silk/typedef.h
+- src/extensions.c
+- src/opus.c
+- src/opus_decoder.c
+- src/opus_multistream.c
+- src/opus_multistream_decoder.c
+- src/opus_private.h

@@ -364,7 +364,7 @@ class Sandbox:
 
     def recorded(self):
         """Sound files in the recordings folder. No test records, so any is from the microphone."""
-        return [name for _, _, files in os.walk(self.recordings) for name in files if name.lower().endswith(".wav")]
+        return [name for _, _, files in os.walk(self.recordings) for name in files if name.lower().endswith((".wav", ".flac"))]
 
     def remove(self):
         for attempt in range(50):

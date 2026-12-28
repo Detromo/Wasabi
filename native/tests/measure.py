@@ -1,6 +1,6 @@
 """Size, start time, memory and idle CPU of a test copy of Wasabi. Usage: measure.py <test build of Wasabi.exe>
 
-Prints the numbers, taken on a hidden desktop (see drive.py). Fails if the program is 716800 bytes (700 KB) or more.
+Prints the numbers, taken on a hidden desktop (see drive.py). Fails if the program is 1258291 bytes (1.2 MB) or more.
 """
 import os
 import sys
@@ -8,7 +8,7 @@ import time
 
 import drive
 
-LIMIT = 700 * 1024
+LIMIT = 1258291
 IDLE_SECONDS = 5
 
 

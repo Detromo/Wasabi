@@ -1,3 +1,4 @@
+// run.ps1: fast links core tags
 // Files, names, settings, bookmarks, playlist, queue and tags (core.cpp, tags.cpp). Usage: core_test.exe <temp folder>
 // recycle() is left out on purpose: it would put files in the user's Recycle Bin.
 #include <algorithm>
