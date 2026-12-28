@@ -92,6 +92,7 @@ public:
     bool deep = false, reverse = false;  // read subfolders too; sort the other way round
     std::vector<TrackId> tracks;     // in the order shown
     std::vector<TrackId> queue;      // played before anything else, then dropped
+    bool sheets_left = false;        // the last folder or list read has cue sheets there was no time to read
     Track& at(TrackId id);
     bool resolve(TrackId id);   // cue track whose sheet was not read yet: read it. false: cannot
     bool load(const Str& folder, Str& error);       // unchanged files keep id, length and tags

@@ -1,4 +1,4 @@
-// run.ps1: fast links aac miniaudio
+// run.ps1: fast links aac miniaudio opus
 // Saving recordings, clips and decoding. Usage: audio_test.exe <temp folder> <samples folder>
 // It includes audio.cpp to reach the recorder's file writing without a microphone. No Player, Recorder or MicLevel is
 // made, so no sound device is opened.
@@ -275,7 +275,7 @@ static void decoding() {
 
     struct Kept { const wchar_t* name; const char* what; double allowed; };
     for (const Kept& k : {Kept{L"sine_a.flac", "FLAC", 0.001}, Kept{L"sine_a.ogg", "OGG", 0.02}, Kept{L"sine_a.mp3", "MP3", 0.02},
-                          Kept{L"sine_a.m4a", "M4A", 0.02}}) {
+                          Kept{L"sine_a.m4a", "M4A", 0.02}, Kept{L"sine_a.opus", "Opus", 0.02}}) {
         if (!wcscmp(k.name, L"sine_a.m4a") && !media_foundation()) {
             not_checked(k.what);
             continue;

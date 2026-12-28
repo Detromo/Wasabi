@@ -1,4 +1,4 @@
-// run.ps1: fast links core tags
+// run.ps1: fast links core cue tags
 // Files, names, settings, bookmarks, playlist, queue and tags (core.cpp, tags.cpp). Usage: core_test.exe <temp folder>
 // recycle() is left out on purpose: it would put files in the user's Recycle Bin.
 #include <algorithm>
@@ -41,9 +41,9 @@ static void texts() {
     CHECK(parse_time(L"83") == 83 && parse_time(L"1:23.5") == 83.5 && parse_time(L"1:02:03") == 3723, "typed times to be read");
     for (const wchar_t* bad : {L"", L"abc", L":5", L"1:2:3:4", L"1.2.3", L"-5"})
         CHECK(parse_time(bad) == -1, "nonsense typed as a time to be refused");
-    for (const wchar_t* yes : {L"a.wav", L"a.MP3", L"x\\b.Flac", L"a.b.ogg", L"a.m4a", L"a.aac", L"a.wma", L"a.aiff"})
+    for (const wchar_t* yes : {L"a.wav", L"a.MP3", L"x\\b.Flac", L"a.b.ogg", L"a.m4a", L"a.aac", L"a.wma", L"a.aiff", L"a.Opus"})
         CHECK(is_audio(yes), "a known audio ending to count as audio");
-    for (const wchar_t* no : {L"a.wa", L".mp3", L"a", L"a.mp3x", L"d.mp3\\a", L"", L"a.", L"a.txt"})
+    for (const wchar_t* no : {L"a.wa", L".mp3", L"a", L"a.mp3x", L"d.mp3\\a", L"", L"a.", L"a.txt", L"a.cue", L"a.pls"})
         CHECK(!is_audio(no), "anything else not to count as audio");
     Track t;
     t.path = L"C:\\m\\a.b.mp3";

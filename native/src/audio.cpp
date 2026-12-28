@@ -423,6 +423,10 @@ std::unique_ptr<Raw> open_raw(const Str& path) {
         case FLAC: raw = std::make_unique<Flac>(f); break;
         case MP3: raw = std::make_unique<Mp3>(f); break;
         case OGG:
+            if (is_opus(f)) {
+                raw = open_opus(f);
+                break;
+            }
             raw = std::make_unique<Ogg>(f);
             if (!raw->rate && (f = open_file(path))) raw = std::make_unique<Flac>(f);  // FLAC can be in OGG too
             break;
@@ -1548,7 +1552,7 @@ double file_seconds(const Str& path) {
     FILE* f = open_file(path);
     if (!f) return -1;
     Kind kind = sniff(f, path);
-    double seconds = kind == OGG ? ogg_seconds(f) : -1;
+    double seconds = kind == OGG ? (is_opus(f) ? opus_seconds(f) : ogg_seconds(f)) : -1;
     fclose(f);
     if (kind == AAC) return aac_seconds(path);
     if (kind == WMA) return wma_seconds(path);

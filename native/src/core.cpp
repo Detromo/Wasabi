@@ -1,5 +1,6 @@
 // Files, settings, bookmarks, playlist and queue. Settings and bookmark files that already exist must keep loading.
 #include "core.h"
+#include "cue.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -139,7 +140,10 @@ static size_t dot_at(const Str& path) {  // where the extension starts, or the e
 Str Track::name() const { return path.substr(name_at(path)); }
 Str Track::stem() const {
     size_t from = name_at(path);
-    return path.substr(from, dot_at(path) - from);
+    if (!piece()) return path.substr(from, dot_at(path) - from);
+    size_t bar = path.find(L'|');  // a cue track: "album 05"
+    Str cue = path.substr(0, bar);
+    return cue.substr(from, dot_at(cue) - from) + L" " + path.substr(bar + 1);
 }
 Str Track::label() const {
     if (tags.title.empty()) return stem();
@@ -148,7 +152,7 @@ Str Track::label() const {
 
 bool is_audio(const Str& path) {
     const wchar_t* ending = path.c_str() + dot_at(path);
-    for (const wchar_t* one : {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff"})
+    for (const wchar_t* one : {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff", L".opus"})
         if (!_wcsicmp(ending, one)) return true;
     return false;
 }
@@ -225,6 +229,7 @@ Str rename_file(const Str& path, const Str& wanted, Str& error) {
     while (last > first && iswspace(wanted[last - 1])) last--;
     Str stem = wanted.substr(first, last - first);
     error.clear();
+    if (path.find(L'|') != Str::npos) return error = L"That is part of a file and cannot be renamed", Str();
     if (stem.empty()) return error = L"Type a name", Str();
     for (wchar_t c : stem)
         if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) return error = L"Not allowed in names: < > : \" / \\ | ? *", Str();
@@ -244,7 +249,7 @@ Str rename_file(const Str& path, const Str& wanted, Str& error) {
 }
 
 bool recycle(void* window, const Str& path) {
-    if (path.empty() || path.find_first_of(L"*?") != Str::npos) return false;  // Windows would take a pattern
+    if (path.empty() || path.find_first_of(L"*?|") != Str::npos) return false;  // a pattern, or part of a file
     Str names = full_path(path);
     names.push_back(0);  // the list ends with two nulls
     SHFILEOPSTRUCTW op = {};
@@ -730,10 +735,108 @@ private:
 struct Found {
     Str path;
     int64_t modified;
+    CueTrack cue = {};  // cue.file empty: an ordinary file
 };
 
+static Str cue_track_path(const Str& cue, int number) {
+    return cue + (number < 10 ? L"|0" : L"|") + std::to_wstring(number);
+}
+
+// The later date of sheet and sound file, so that an edit of either is noticed.
+static int64_t cue_date(int64_t sheet, const Str& sound) {
+    bool folder;
+    int64_t modified = 0;
+    return look(sound, folder, modified) ? std::max(sheet, modified) : sheet;
+}
+
+// What the sheet says about the track. A changed piece is measured again.
+static void take_cue(Track& t, const CueTrack& c, int64_t modified) {
+    bool changed = t.file.empty() ? t.scanned : t.from != c.from || t.to != c.to || !same_path(t.file, c.file);
+    if (changed || (t.modified && modified != t.modified)) t.seconds = UNKNOWN, t.scanned = false, t.tags = Tags();
+    t.file = c.file, t.from = c.from, t.to = c.to, t.modified = modified;
+    Tags before = t.tags;  // gain found in the sound file stays if the sheet says nothing
+    t.tags = c.tags;
+    for (float Tags::*field : {&Tags::gain, &Tags::peak, &Tags::album_gain, &Tags::album_peak})
+        if (std::isnan(t.tags.*field)) t.tags.*field = before.*field;
+}
+
+// All tracks of a sheet that was opened by itself.
+static void list_cue(const Str& cue, int64_t modified, std::vector<Found>& out) {
+    Str error;
+    for (CueTrack& c : read_cue(cue, error)) {
+        int64_t date = cue_date(modified, c.file);
+        out.push_back({cue_track_path(cue, c.number), date, std::move(c)});
+    }
+}
+
+// Reading sheets is given this long for one folder, list or drop, so that the window does not stand still. Only the
+// time spent in them counts.
+constexpr ULONGLONG SHEET_TIME = 3000;
+constexpr int CUE_LEAD = 3 * 75;  // a first track that starts later than this leaves sound before it: the file stays listed
+
+static std::vector<CueTrack> timed_cue(const Str& cue, std::vector<int>* missing, ULONGLONG* spent) {  // spent: none, not timed
+    auto now = [] { return sheet_world.clock ? sheet_world.clock() : GetTickCount64(); };
+    Str error;
+    ULONGLONG start = spent ? now() : 0;
+    std::vector<CueTrack> tracks = read_cue(cue, error, missing);
+    if (spent) *spent += now() - start;
+    return tracks;
+}
+
+// The folder rule: a sheet with two or more tracks in one of the files takes that file's place. If two sheets claim
+// a file, the first by name has it. For each file: what stands there instead; nothing: the file as it is.
+// Of a sheet that there is no time to read, the tracks already known are used if neither file has a new date; if there
+// are none, left is set and the file stays as it is. spent null: not timed.
+static std::vector<std::vector<Found>> claim(const std::vector<Found>& found, const std::vector<Found>& sheets, ULONGLONG* spent,
+                                             const std::vector<Track>& known, bool& left) {
+    std::vector<std::vector<Found>> parts(found.size());
+    if (sheets.empty()) return parts;
+    std::map<Str, size_t> by_name, files;
+    for (size_t i = 0; i < sheets.size(); i++) by_name[normcase(sheets[i].path)] = i;
+    for (size_t i = 0; i < found.size(); i++) files[normcase(found[i].path)] = i;
+    std::map<Str, std::map<int, const Track*>> read_before;  // by sheet and number; made when first needed
+    bool sorted = false;
+    size_t count = 0;
+    for (const auto& [name, index] : by_name) {
+        if (count >= 50000) break;
+        const Found& sheet = sheets[index];
+        std::vector<CueTrack> tracks;
+        if (!spent || *spent < SHEET_TIME) tracks = timed_cue(sheet.path, nullptr, spent);
+        else {
+            if (!sorted) {
+                Str cue;
+                int number;
+                for (const Track& t : known)
+                    if (!t.file.empty() && split_cue_path(t.path, cue, number)) read_before[normcase(cue)][number] = &t;
+                sorted = true;
+            }
+            for (const auto& [number, t] : read_before[name]) {
+                auto file = files.find(normcase(t->file));
+                if (file != files.end() && t->modified == std::max(sheet.modified, found[file->second].modified))
+                    tracks.push_back({number, t->file, t->from, t->to, t->tags});
+            }
+            if (tracks.empty()) left = true;
+        }
+        for (size_t i = 0, end; i < tracks.size(); i = end) {  // the tracks of one file stand together
+            for (end = i + 1; end < tracks.size() && same_path(tracks[end].file, tracks[i].file);) end++;
+            auto file = files.find(normcase(tracks[i].file));
+            if (end - i < 2 || file == files.end() || !parts[file->second].empty()) continue;
+            const Found& sound = found[file->second];
+            if (tracks[i].from > CUE_LEAD) parts[file->second].push_back(sound);
+            for (size_t k = i; k < end; k++) {
+                tracks[k].file = sound.path;
+                parts[file->second].push_back({cue_track_path(sheet.path, tracks[k].number),
+                                               std::max(sheet.modified, sound.modified), tracks[k]});
+            }
+            count += end - i;
+        }
+    }
+    return parts;
+}
+
 // On failure GetLastError() tells why. deep: also what is inside its folders, as far as is reasonable.
-static bool list_folder(const Str& folder, std::vector<Found>& out, bool deep = false, int level = 0, ULONGLONG until = 0) {
+static bool walk_folder(const Str& folder, std::vector<Found>& out, std::vector<Found>& sheets, bool deep, int level = 0,
+                        ULONGLONG until = 0) {
     if (!until) until = GetTickCount64() + 5000;
     std::vector<Str> inner;
     WIN32_FIND_DATAW entry;
@@ -743,14 +846,30 @@ static bool list_folder(const Str& folder, std::vector<Found>& out, bool deep = 
     do {
         if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
             if (is_audio(entry.cFileName)) out.push_back({inside(folder, entry.cFileName), ticks(entry.ftLastWriteTime)});
+            else if (is_cue(entry.cFileName)) sheets.push_back({inside(folder, entry.cFileName), ticks(entry.ftLastWriteTime)});
         } else if (deep && level < 12 && entry.cFileName[0] != L'.' && entry.cFileName[0] != L'$' &&  // links could lead round in circles
                    !(entry.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
             inner.push_back(inside(folder, entry.cFileName));
     } while (FindNextFileW(search, &entry));
     FindClose(search);
     for (const Str& one : inner)
-        if (out.size() < 50000 && GetTickCount64() < until) list_folder(one, out, true, level + 1, until);
+        if (out.size() < 50000 && GetTickCount64() < until) walk_folder(one, out, sheets, true, level + 1, until);
     return true;
+}
+
+// Adds what is in the folder, cue tracks in place of the files they are part of. false: see walk_folder.
+static bool list_folder(const Str& folder, std::vector<Found>& out, bool deep, ULONGLONG& spent, const std::vector<Track>& known,
+                        bool& left) {
+    std::vector<Found> files, sheets;
+    bool good = walk_folder(folder, files, sheets, deep);
+    DWORD why = GetLastError();
+    std::vector<std::vector<Found>> parts = claim(files, sheets, &spent, known, left);
+    for (size_t i = 0; i < files.size(); i++) {
+        if (parts[i].empty()) out.push_back(std::move(files[i]));
+        else for (Found& one : parts[i]) out.push_back(std::move(one));
+    }
+    SetLastError(why);
+    return good;
 }
 
 static void sort_tracks(std::vector<TrackId>& ids, const std::vector<Track>& all, const Str& how, bool backwards = false) {
@@ -764,6 +883,8 @@ static void sort_tracks(std::vector<TrackId>& ids, const std::vector<Track>& all
     for (TrackId id : ids) {
         const Track& t = all[size_t(id)];
         Str text = casefold(how == L"title" ? t.label() : how == L"path" ? t.path : t.name());
+        if (size_t bar = text.rfind(L'|'); how != L"title" && t.piece() && bar + 3 == text.size())
+            text.insert(bar + 1, 1, L'0');  // so that track 99 comes before track 100
         if (how == L"album") {  // the folder keeps discs, and albums that share a name, apart
             wchar_t number[16];
             swprintf(number, 16, L"\1%06d\1", std::clamp(t.tags.number, 0, 999999));
@@ -791,15 +912,63 @@ Track& Playlist::at(TrackId id) {
     return all[size_t(id)];
 }
 
-bool Playlist::resolve(TrackId id) {  // cue sheets cannot be read yet
-    const Track& t = at(id);
-    return !t.path.empty() && !(t.piece() && t.file.empty());
+struct Sheet {
+    std::vector<CueTrack> tracks;
+    std::vector<int> missing;  // numbers of tracks whose sound file is not there
+};
+using Sheets = std::map<Str, Sheet>;  // each sheet is read once
+
+// Opening a file over a network can take very long, and a server must not be contacted just by loading a list.
+static bool on_network(const Str& path) {
+    if (!path.compare(0, 2, L"\\\\")) return true;
+    Str root = path.substr(0, 3);
+    return (sheet_world.drive ? sheet_world.drive(root.c_str()) : GetDriveTypeW(root.c_str())) == DRIVE_REMOTE;
+}
+
+// false: the track could not be filled in. spent: a sheet is only read while there is time, else left is set
+static bool fill_cue(Track& t, Sheets& sheets, ULONGLONG* spent = nullptr, bool* left = nullptr) {
+    Str cue;
+    int number;
+    if (!split_cue_path(t.path, cue, number)) return false;
+    Str key = normcase(cue);
+    auto sheet = sheets.find(key);
+    if (sheet == sheets.end()) {
+        if (spent && *spent >= SHEET_TIME) {
+            if (t.file.empty()) *left = true;
+            return false;
+        }
+        sheet = sheets.try_emplace(key).first;
+        sheet->second.tracks = timed_cue(cue, &sheet->second.missing, spent);
+    }
+    const std::vector<CueTrack>& list = sheet->second.tracks;
+    auto found = std::lower_bound(list.begin(), list.end(), number, [](const CueTrack& c, int n) { return c.number < n; });
+    if (found == list.end() || found->number != number) {
+        // The sheet was read and has no such track to play: old times must not be used. Unreadable: kept as it was.
+        if (!t.file.empty() && (!list.empty() || !sheet->second.missing.empty()))
+            t.file.clear(), t.from = 0, t.to = -1, t.seconds = UNKNOWN, t.scanned = false;
+        return false;
+    }
+    bool folder;
+    int64_t modified = 0;
+    look(cue, folder, modified);
+    take_cue(t, *found, cue_date(modified, found->file));
+    return true;
+}
+
+bool Playlist::resolve(TrackId id) {
+    Track& t = at(id);
+    if (t.path.empty()) return false;
+    if (!t.piece() || !t.file.empty()) return true;
+    Sheets sheets;
+    return fill_cue(t, sheets);
 }
 
 bool Playlist::load(const Str& path, Str& error) {
     std::vector<Found> found;
     Str opened = full_path(path);
-    bool good = list_folder(opened, found, deep);
+    ULONGLONG spent = 0;
+    sheets_left = false;
+    bool good = list_folder(opened, found, deep, spent, all, sheets_left);
     error = good ? Str() : L"Cannot open the folder: " + system_text(GetLastError());
     Index index(all, tracks, found.size());
     folder = opened;  // also on failure: the recordings folder appears with the first recording
@@ -808,6 +977,7 @@ bool Playlist::load(const Str& path, Str& error) {
     std::vector<char> listed(all.size() + found.size());
     for (const Found& f : found) {
         TrackId id = index.enter(f.path, f.modified);
+        if (!f.cue.file.empty()) take_cue(all[size_t(id)], f.cue, f.modified);
         if (!listed[size_t(id)]++) tracks.push_back(id);
     }
     arrange();
@@ -833,6 +1003,23 @@ TrackId Playlist::add(const Str& given, double seconds) {
     bool is_folder;
     int64_t modified;
     if (!look(path, is_folder, modified) || is_folder) return -1;
+    if (is_cue(path)) {  // its tracks; the first is the answer
+        std::vector<Found> found;
+        list_cue(path, modified, found);
+        if (found.empty()) return -1;
+        Index index(all, tracks, found.size());
+        std::vector<char> listed(all.size() + found.size());
+        for (TrackId id : tracks) listed[size_t(id)] = 1;
+        TrackId first = -1;
+        for (const Found& f : found) {
+            TrackId id = index.enter(f.path, f.modified);
+            take_cue(all[size_t(id)], f.cue, f.modified);
+            if (first < 0) first = id;
+            if (!listed[size_t(id)]++) tracks.push_back(id);
+        }
+        arrange();
+        return first;
+    }
     TrackId id = Index(all, tracks, 1).enter(path, modified);
     if (seconds != UNKNOWN) all[size_t(id)].seconds = seconds;
     if (std::find(tracks.begin(), tracks.end(), id) == tracks.end()) tracks.push_back(id);
@@ -841,14 +1028,43 @@ TrackId Playlist::add(const Str& given, double seconds) {
 }
 
 void Playlist::add_all(const std::vector<Str>& paths) {
-    std::vector<Found> found;
-    std::vector<size_t> ends;  // in found, for each path
+    std::vector<std::vector<Found>> groups;  // what each path gives
+    std::vector<Found> loose, sheets;        // sound files and cue sheets given by name
+    std::vector<size_t> loose_at, sheet_at;  // their groups
+    ULONGLONG spent = 0;
+    sheets_left = false;
     for (const Str& given : paths) {
         Found one{full_path(given), 0};
         bool is_folder;
         if (!look(one.path, is_folder, one.modified)) continue;
-        if (is_folder) list_folder(one.path, found, deep);
-        else if (is_audio(one.path)) found.push_back(std::move(one));
+        groups.emplace_back();
+        if (is_folder) list_folder(one.path, groups.back(), deep, spent, all, sheets_left);
+        else if (is_audio(one.path)) {
+            groups.back().push_back(one);
+            loose.push_back(std::move(one)), loose_at.push_back(groups.size() - 1);
+        } else if (is_cue(one.path) && std::none_of(sheets.begin(), sheets.end(), [&](const Found& f) { return same_path(f.path, one.path); }))
+            sheets.push_back(std::move(one)), sheet_at.push_back(groups.size() - 1);
+    }
+    if (!sheets.empty()) {
+        // For files given along with their sheet, or listed by a given folder, the folder rule holds: nothing comes
+        // twice. The sheet's tracks in other files are added as if it were given alone.
+        std::map<Str, bool> sounds;
+        for (const std::vector<Found>& group : groups)
+            for (const Found& f : group) sounds[normcase(f.cue.file.empty() ? f.path : f.cue.file)] = true;
+        std::vector<std::vector<Found>> parts = claim(loose, sheets, nullptr, all, sheets_left);  // asked for by name: not timed
+        for (size_t i = 0; i < loose.size(); i++)
+            if (!parts[i].empty()) groups[loose_at[i]] = std::move(parts[i]);
+        for (size_t i = 0; i < sheets.size(); i++) {
+            std::vector<Found> own;
+            list_cue(sheets[i].path, sheets[i].modified, own);
+            for (Found& f : own)
+                if (!sounds.count(normcase(f.cue.file))) groups[sheet_at[i]].push_back(std::move(f));
+        }
+    }
+    std::vector<Found> found;
+    std::vector<size_t> ends;  // in found, for each path
+    for (std::vector<Found>& group : groups) {
+        for (Found& f : group) found.push_back(std::move(f));
         ends.push_back(found.size());
     }
     Index index(all, tracks, found.size());
@@ -859,6 +1075,7 @@ void Playlist::add_all(const std::vector<Str>& paths) {
         std::vector<TrackId> group;
         for (; i < end; i++) {
             TrackId id = index.enter(found[i].path, found[i].modified);
+            if (!found[i].cue.file.empty()) take_cue(all[size_t(id)], found[i].cue, found[i].modified);
             if (!listed[size_t(id)]++) group.push_back(id);
         }
         sort_tracks(group, all, deep ? L"path" : L"name");
@@ -877,8 +1094,21 @@ void Playlist::mix_once() { mix(tracks, 0, luck()); }
 
 int Playlist::drop_missing(std::vector<TrackId>& gone) {
     std::map<Str, bool> drives;  // is it there?
+    Sheets sheets;
     for (TrackId id : tracks) {
-        const Str& path = all[size_t(id)].path;
+        Track& t = all[size_t(id)];
+        Str path = t.audio();
+        if (t.piece() && t.file.empty()) {  // not read: is it the sheet that is gone, or the sound file, or neither?
+            path = t.path.substr(0, t.path.find(L'|'));
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                Str cue;
+                int number;
+                if (fill_cue(t, sheets) || !split_cue_path(t.path, cue, number)) continue;
+                const std::vector<int>& absent = sheets[normcase(cue)].missing;
+                if (std::find(absent.begin(), absent.end(), number) != absent.end()) gone.push_back(id);
+                continue;
+            }
+        }
         if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
         DWORD why = GetLastError();
         if (why != ERROR_FILE_NOT_FOUND && why != ERROR_PATH_NOT_FOUND) continue;
@@ -987,6 +1217,9 @@ static Str line_path(const Str& line, const Str& folder) {  // the full path of 
         if (FAILED(PathCreateFromUrlW(line.c_str(), path.data(), &size, 0))) return Str();
         path.resize(wcslen(path.c_str()));
     } else if (line.find(L"://") != Str::npos) return Str();
+    Str cue, track;  // "x.cue|05" names a cue track: the rules are for the part before the bar
+    if (int number; split_cue_path(path, cue, number)) track = path.substr(cue.size()), path = cue;
+    if (path.empty()) return Str();
     std::replace(path.begin(), path.end(), L'/', L'\\');
     bool rooted = path[0] == L'\\', drive = path.size() > 1 && path[1] == L':';
     if (rooted && (path.size() < 2 || path[1] != L'\\')) {
@@ -995,7 +1228,8 @@ static Str line_path(const Str& line, const Str& folder) {  // the full path of 
     for (size_t i = 0; i < path.size(); i++)  // no file can be called that
         if (path[i] < 32 || wcschr(L"<>\"|?*", path[i]) || (path[i] == L':' && i != 1)) return Str();
     path = full_path(path);
-    return is_audio(path) && path.compare(0, 4, L"\\\\.\\") ? path : Str();  // the last one is a device
+    if (!(track.empty() ? is_audio(path) : is_cue(path)) || !path.compare(0, 4, L"\\\\.\\")) return Str();  // that is a device
+    return path + track;
 }
 
 static Str short_path(const Str& path, const Str& folder) {  // relative to the folder if both are on the same drive
@@ -1035,10 +1269,29 @@ bool Playlist::load_m3u(const Str& path, Str& error) {
     std::vector<Line> lines;
     Str parent = opened.substr(0, name_at(opened));
     double seconds = UNKNOWN;
+    bool pls = opened.size() > 4 && !_wcsicmp(opened.c_str() + opened.size() - 4, L".pls") &&
+               text.compare(0, 7, L"#EXTM3U");  // what was saved under that name is still M3U
+    std::map<long, Line> numbered;  // of a PLS, in number order
     for (size_t i = 0, end; i < text.size(); i = end + 1) {
         end = std::min(text.find_first_of(L"\r\n", i), text.size());
         Str line = strip(text.substr(i, end - i), L" \t");
         if (line.empty()) continue;
+        if (pls) {  // FileN=path and LengthN=seconds
+            bool is_file = !_wcsnicmp(line.c_str(), L"File", 4);
+            if (!is_file && _wcsnicmp(line.c_str(), L"Length", 6)) continue;
+            wchar_t* rest;
+            long number = wcstol(line.c_str() + (is_file ? 4 : 6), &rest, 10);
+            while (*rest == L' ' || *rest == L'\t') rest++;
+            if (number < 1 || number > 999999 || *rest++ != L'=') continue;
+            Str value = strip(rest, L" \t");
+            Line& entry = numbered.try_emplace(number, Line{Str(), UNKNOWN}).first->second;
+            if (is_file) entry.path = value.empty() ? Str() : line_path(value, parent);
+            else {
+                double length = _wcstod_l(value.c_str(), nullptr, nullptr);
+                entry.seconds = length > 0 && length < 1e9 ? length : UNKNOWN;
+            }
+            continue;
+        }
         if (line[0] == L'#') {
             if (!_wcsnicmp(line.c_str(), L"#EXTINF:", 8)) {
                 double value = _wcstod_l(line.c_str() + 8, nullptr, nullptr);
@@ -1050,7 +1303,14 @@ bool Playlist::load_m3u(const Str& path, Str& error) {
         if (!target.empty()) lines.push_back({std::move(target), seconds});
         seconds = UNKNOWN;
     }
+    for (auto& [number, entry] : numbered)
+        if (!entry.path.empty()) lines.push_back(std::move(entry));
     // The files are not looked at here: a drive or server that is away would take long. Playing shows what is missing.
+    // Cue sheets are read, for their titles; one on the network, or one that there is no time for, waits until a track
+    // of it is wanted (resolve).
+    Sheets sheets;
+    ULONGLONG spent = 0;
+    sheets_left = false;
     Index index(all, tracks, lines.size());
     file = opened;
     folder.clear();
@@ -1058,6 +1318,8 @@ bool Playlist::load_m3u(const Str& path, Str& error) {
     std::vector<char> listed(all.size() + lines.size());
     for (const Line& line : lines) {
         TrackId id = index.enter(line.path, 0);
+        Track& t = all[size_t(id)];
+        if (t.piece() && !on_network(t.path)) fill_cue(t, sheets, &spent, &sheets_left);
         if (all[size_t(id)].seconds == UNKNOWN) all[size_t(id)].seconds = line.seconds;
         if (!listed[size_t(id)]++) tracks.push_back(id);
     }

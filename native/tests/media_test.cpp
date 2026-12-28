@@ -1,4 +1,4 @@
-// run.ps1: fast alone links aac level miniaudio
+// run.ps1: fast alone links aac level miniaudio opus
 // Files made by Windows' own encoders, and damage to them. Usage: media_test.exe <temp folder>
 // It runs alone: the program under test gives up on Windows after 3 or 10 s without an answer, so a busy laptop could
 // make it fail for no fault of its own.

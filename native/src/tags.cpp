@@ -105,6 +105,7 @@ void join(Str& to, const Str& values) {  // values are separated by nulls; to ge
 struct Result {
     Tags tags;
     float gain[2] = {NAN, NAN}, peak[2] = {NAN, NAN};  // of the track, of the album
+    float r128[2] = {NAN, NAN};                        // Opus's own gains, as ReplayGain
 
     void text(Str& to, const Str& values) {  // the first place that has it wins
         if (to.empty()) join(to, values);
@@ -125,9 +126,22 @@ struct Result {
             if (i < 2 ? std::abs(number) <= 60 : number > 0 && number <= 100) (i < 2 ? gain : peak)[i % 2] = float(number);
         }
     }
+    void loudness(const Str& name, const Str& value) {  // a whole number of 1/256 dB against -23 LUFS
+        const bool track = !_wcsicmp(name.c_str(), L"R128_TRACK_GAIN");
+        if (!track && _wcsicmp(name.c_str(), L"R128_ALBUM_GAIN")) return;
+        wchar_t* end;
+        long number = wcstol(value.c_str(), &end, 10);
+        if (end == value.c_str() || *end || number < -32768 || number > 32767) return;
+        const float db = float(number) / 256 + 5;  // ReplayGain aims 5 dB higher, at -18
+        if (std::abs(db) <= 60) r128[track ? 0 : 1] = db;
+    }
     Tags finish() {
+        for (int i = 0; i < 2; i++)
+            if (std::isnan(gain[i])) gain[i] = r128[i];  // ReplayGain tags win
         tags.gain = std::isnan(gain[0]) ? gain[1] : gain[0];
         tags.peak = std::isnan(peak[0]) ? peak[1] : peak[0];
+        tags.album_gain = std::isnan(gain[1]) ? gain[0] : gain[1];
+        tags.album_peak = std::isnan(peak[1]) ? peak[0] : peak[1];
         return std::move(tags);
     }
 };
@@ -276,7 +290,7 @@ void id3v1(File& file, Result& r) {
     if (!tag[125] && !t.number) t.number = tag[126];
 }
 
-// ---------------------------------------------------------------- Vorbis comments (FLAC, OGG)
+// ---------------------------------------------------------------- Vorbis comments (FLAC, OGG, Opus)
 
 class Packets {  // plain bytes, or the packets of an OGG stream, which can go on over many pages
 public:
@@ -339,7 +353,7 @@ private:
     }
 };
 
-void vorbis(Packets& in, Result& r) {
+void vorbis(Packets& in, Result& r, bool opus = false) {
     Byte raw[4];
     if (!in.read(raw, 4) || !in.read(nullptr, little(raw)) || !in.read(raw, 4)) return;
     Str title, artist, album;
@@ -354,14 +368,16 @@ void vorbis(Packets& in, Result& r) {
         Str* to = !_wcsicmp(name.c_str(), L"title") ? &title : !_wcsicmp(name.c_str(), L"artist") ? &artist
                   : !_wcsicmp(name.c_str(), L"album") ? &album : nullptr;
         bool number = !_wcsicmp(name.c_str(), L"tracknumber"), gain = !_wcsnicmp(name.c_str(), L"replaygain_", 11);
-        size_t part = to || number || gain ? std::min(size, MOST) : start;
+        bool loud = opus && !_wcsnicmp(name.c_str(), L"R128_", 5);
+        size_t part = to || number || gain || loud ? std::min(size, MOST) : start;
         data.resize(part);
         if (!in.read(data.data() + start, part - start)) break;
-        if (to || number || gain) {
+        if (to || number || gain || loud) {
             Str value = decode(reinterpret_cast<Byte*>(data.data()) + equals + 1, part - equals - 1, CP_UTF8);
             if (to) join(*to, value);
             if (number) r.number(value);
             if (gain) r.gains(name, value);
+            if (loud) r.loudness(name, value);
         }
         if (!in.read(nullptr, size - part)) break;
     }
@@ -386,8 +402,11 @@ void flac(File& file, uint64_t at, Result& r) {
 
 void ogg(File& file, uint64_t at, Result& r) {
     Packets in(file, at);
-    Byte head[7];
-    if (in.read(head, 7) && !memcmp(head, "\x01vorbis", 7) && in.next_packet() && in.read(head, 7) && !memcmp(head, "\x03vorbis", 7))
+    Byte head[8];
+    if (!in.read(head, 7)) return;
+    if (!memcmp(head, "OpusHea", 7)) {
+        if (in.next_packet() && in.read(head, 8) && !memcmp(head, "OpusTags", 8)) vorbis(in, r, true);
+    } else if (!memcmp(head, "\x01vorbis", 7) && in.next_packet() && in.read(head, 7) && !memcmp(head, "\x03vorbis", 7))
         vorbis(in, r);
 }
 
