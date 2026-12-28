@@ -114,6 +114,17 @@ static void no_overwrite() {
     CHECK(!again.create(old[0], 1) && get(old[0]) == "an earlier recording", "creating a WAV file never to overwrite one");
 }
 
+// Hands over a packet and goes on trying as the recorder does, until it is saved or given up
+static bool lasts(Tape* t, const short* data, int n) {
+    Watch watch("a failing save");
+    if (!t->take(data, n)) return false;
+    while (t->failing) {
+        Sleep(100);
+        if (!t->save()) return false;
+    }
+    return true;
+}
+
 static void failed_writes() {
     std::vector<short> packet = heard_from(0, RATE / 4);
 
@@ -128,7 +139,7 @@ static void failed_writes() {
     CloseHandle(t->file.file);  // from now on every write fails: the handle can only read
     t->file.file = CreateFileW(t->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     SetLastError(0);
-    bool wrote = t->take(packet.data(), RATE / 4);
+    bool wrote = lasts(t, packet.data(), RATE / 4);
     DWORD why = GetLastError();
     CHECK(!wrote, "a failed write to be reported");
     CHECK(why == ERROR_ACCESS_DENIED, "Windows' reason for the failure (access denied) to be kept");
@@ -139,7 +150,7 @@ static void failed_writes() {
     CHECK(t->take(packet.data(), RATE / 4), "the first save to succeed");
     HANDLE other = CreateFileW(t->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(LockFile(other, 0, 0, 44, 0), "the test to be able to lock the header");
-    CHECK(!t->take(packet.data(), RATE / 4), "a header that cannot be updated to be reported");
+    CHECK(!lasts(t, packet.data(), RATE / 4), "a header that cannot be updated to be reported");
     UnlockFile(other, 0, 0, 44, 0);
     CloseHandle(other);
     t->release();
@@ -149,7 +160,7 @@ static void failed_writes() {
     before = get(t->path);
     other = CreateFileW(t->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(LockFile(other, DWORD(before.size()), 0, 1 << 20, 0), "the test to be able to lock the space after the sound");
-    CHECK(!t->take(packet.data(), RATE / 4), "samples that cannot be written to be reported");
+    CHECK(!lasts(t, packet.data(), RATE / 4), "samples that cannot be written to be reported");
     CHECK(get(t->path) == before && read16(t->path).valid, "the header not to promise samples that were not written");
     UnlockFile(other, DWORD(before.size()), 0, 1 << 20, 0);
     CloseHandle(other);
@@ -352,6 +363,40 @@ static void joined_pieces(const Str& path, const char* what) {
     expect(render_all(*engine).size() == 2 * 10000 && engine->place(0) == 50000, "the player's positions to be those in the piece");
 }
 
+// A loop inside a piece counts within it; an empty piece gives nothing and is no trouble
+static void loops_and_empty_pieces(const Str& path) {
+    const std::vector<float> straight = decode_all(*Decoder::open(path, 2));
+    auto engine = engine_of(Decoder::open_piece(path, 2, Piece{30000, 90000, L""}));
+    engine->first = 1000, engine->last = 3000;
+    std::vector<float> got(size_t(8000) * 2), want = frames_of(straight, 30000, 33000);
+    CHECK(engine->render(got.data(), 8000) == 8000, "a loop inside a piece to go on");
+    for (int round = 0; round < 3; round++) {
+        std::vector<float> part = frames_of(straight, 31000, 33000);
+        want.insert(want.end(), part.begin(), part.end());
+    }
+    want.resize(got.size());
+    // The frames around each jump are compared as they are: a jump in a plain file is exact
+    CHECK(got == want, "the loop's times to count from the start of the piece");
+
+    engine = engine_of(Decoder::open_piece(path, 2, Piece{30000, 90000, L""}));
+    engine->first = 59000, engine->last = -1;
+    engine->jump(59000);
+    CHECK(engine->render(got.data(), 3000) == 3000 && engine->place(2500) >= 59000 && engine->place(2500) < 60000,
+          "a loop to the end to turn back where the piece ends");
+
+    Watch watch("an empty piece");
+    auto empty = Decoder::open_piece(path, 2, Piece{30000, 30000, L""});
+    float part[2048];
+    CHECK(empty && empty->read(part, 1024) == 0 && empty->seek(5) && empty->read(part, 1024) == 0 && !empty->broken(),
+          "an empty piece to open and give nothing");
+    engine = engine_of(std::move(empty));
+    engine->first = 0;
+    CHECK(engine->render(part, 1024) == 0 && engine->empty, "an empty piece, also looped, to end at once");
+    Str error;
+    CHECK(save_clip(path, 0, -1, false, false, error, Piece{30000, 30000, L""}).empty() && error == L"nothing would be left",
+          "no clip of an empty piece");
+}
+
 static void pieces() {
     Str folder = dir + L"\\pieces", error;
     CreateDirectoryW(folder.c_str(), nullptr);
@@ -362,6 +407,7 @@ static void pieces() {
     joined_pieces(source, "WAV");
     joined_pieces(at48, "48 kHz WAV");
     joined_pieces(flac, "FLAC");
+    loops_and_empty_pieces(source);
     CHECK(!Decoder::open_piece(folder + L"\\none.wav", 2, Piece{10, 20, L""}), "a piece of a missing file to be unreadable");
 
     // Clips count within the piece: seconds 1 to 3 of the file
@@ -382,6 +428,8 @@ static void pieces() {
     CHECK(save_clip(source, 0, 1, false, false, error, Piece{0, RATE, L"..\\..\\a/b:c*?"}) == folder + L"\\....abc clip.wav",
           "nothing in a piece's name to lead out of the folder");
     CHECK(save_clip(source, 0, 1, false, false, error, Piece{0, RATE, L""}) == folder + L"\\album clip.wav", "a piece without a name to use the file's");
+    CHECK(save_clip(source, 0, 1, false, false, error, Piece{0, RATE, L"/:*?"}) == folder + L"\\album clip 2.wav",
+          "a name with nothing usable in it to give the file's");
 
     Opening* opening = new Opening;  // how the player opens the next track
     opening->path = source, opening->piece = piece;

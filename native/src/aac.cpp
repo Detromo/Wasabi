@@ -621,6 +621,7 @@ struct Other final : Base {  // Media Foundation's own reader
         if (source->missing) missing = true;
         if (FAILED(source->result)) return false;
         rate = source->rate, channels = source->channels;
+        broken |= plan.unread;
         return measured() && (!skip || seek(0));
     }
     long long stated() const { return total >= 0 ? skip + total : llround(plan.seconds * rate); }  // the end; < 0: unknown

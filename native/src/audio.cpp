@@ -74,6 +74,9 @@ struct Shared {
     }
 };
 
+// Frame numbers are limited to this, years of sound, so that sums and products of them cannot overflow
+constexpr long long FAR_FRAME = 1ll << 40;
+
 short to_short(float x) { return short(lrintf(std::clamp(x, -1.f, 32767 / 32768.f) * 32768)); }
 
 // A read that failed looks like the end of the file to the decoders. The file remembers that it happened.
@@ -505,7 +508,7 @@ public:
         return done;
     }
     bool seek(long long frame) override {
-        frame = std::max(0ll, frame);
+        frame = std::clamp(frame, 0ll, FAR_FRAME);
         if (rate == raw->rate) return raw->seek(frame);
         out_at = frame;
         long long from = std::max(0ll, frame * raw->rate / rate - half + 1);
@@ -920,7 +923,7 @@ public:
 
     // Start again from this place, with nothing of the old sound left.
     bool jump(double place) {
-        bool ok = now.file->seek(frame = llround(std::max(0., place)));
+        bool ok = now.file->seek(frame = llround(std::clamp(place, 0., double(FAR_FRAME))));
         ready.clear(), ready_at = 0;
         stretch.on = false;
         chain.reset();
@@ -1045,13 +1048,13 @@ bool give_up(ULONGLONG until) {  // the usual patience ends at `until`
 }
 
 // Windows converts to the device's own rate. Without event callbacks it need not wake us 100 times a second.
-HRESULT open_client(IMMDevice* device, int channels, int bits, int ms, Com<IAudioClient>& to) {
+HRESULT open_client(IMMDevice* device, int channels, int bits, int ms, Com<IAudioClient>& to, int rate = RATE, DWORD flags = 0) {
     WAVEFORMATEX f{};
     f.wFormatTag = WORD(bits == 32 ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM);
-    f.nChannels = WORD(channels), f.nSamplesPerSec = RATE, f.wBitsPerSample = WORD(bits);
-    f.nBlockAlign = WORD(channels * bits / 8), f.nAvgBytesPerSec = RATE * f.nBlockAlign;
+    f.nChannels = WORD(channels), f.nSamplesPerSec = DWORD(rate), f.wBitsPerSample = WORD(bits);
+    f.nBlockAlign = WORD(channels * bits / 8), f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign;
     HRESULT r = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&to));
-    if (SUCCEEDED(r)) r = to->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    if (SUCCEEDED(r)) r = to->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                          ms * 10000ll, 0, &f, nullptr);
     if (r == REGDB_E_CLASSNOTREG || r == AUDCLNT_E_SERVICE_NOT_RUNNING || HRESULT_FACILITY(r) == FACILITY_RPC ||
         r == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED) || r == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)) service_down = GetTickCount64();
@@ -1522,7 +1525,8 @@ class Slice final : public Decoder {
     long long first, length, at = 0;  // length -1: to the end of the file; at: next frame of the piece
 
 public:
-    Slice(std::unique_ptr<Decoder> f, long long from, long long to) : file(std::move(f)), first(from), length(to < 0 ? -1 : std::max(0ll, to - from)) {}
+    Slice(std::unique_ptr<Decoder> f, long long from, long long to)
+        : file(std::move(f)), first(std::min(from, FAR_FRAME)), length(to < 0 ? -1 : std::max(0ll, std::min(to, FAR_FRAME) - first)) {}
     int read(float* out, int frames) override {
         if (length >= 0) frames = int(std::clamp<long long>(length - at, 0, frames));
         int n = frames > 0 ? file->read(out, frames) : 0;
@@ -1530,7 +1534,7 @@ public:
         return n;
     }
     bool seek(long long frame) override {
-        at = std::max(0ll, frame);
+        at = std::clamp(frame, 0ll, FAR_FRAME);
         return file->seek(first + (length >= 0 ? std::min(at, length) : at));
     }
     bool broken() const override { return file->broken(); }
@@ -1667,12 +1671,12 @@ Str system_text(DWORD error) {
 
 struct WaveFile {  // 16-bit WAV whose header is right after every write
     HANDLE file = INVALID_HANDLE_VALUE;
-    int channels = 1;
+    int channels = 1, rate = RATE;
     unsigned bytes = 0;
     ~WaveFile() { close(); }
     void close() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file), file = INVALID_HANDLE_VALUE; }
-    bool create(const Str& path, int c) {
-        channels = c, bytes = 0;
+    bool create(const Str& path, int c, int hz = RATE) {
+        channels = c, rate = hz, bytes = 0;
         file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         return file != INVALID_HANDLE_VALUE;
     }
@@ -1686,8 +1690,8 @@ struct WaveFile {  // 16-bit WAV whose header is right after every write
     }
     bool header() {
         struct { char riff[4]; unsigned size; char type[8]; unsigned length; WORD tag, channels; unsigned rate, speed; WORD align, bits; char data[4]; unsigned bytes; } h =
-            {{'R', 'I', 'F', 'F'}, 36 + bytes, {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}, 16, 1, WORD(channels), unsigned(RATE),
-             unsigned(RATE * channels * 2), WORD(channels * 2), 16, {'d', 'a', 't', 'a'}, bytes};
+            {{'R', 'I', 'F', 'F'}, 36 + bytes, {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}, 16, 1, WORD(channels), unsigned(rate),
+             unsigned(rate * channels * 2), WORD(channels * 2), 16, {'d', 'a', 't', 'a'}, bytes};
         static_assert(sizeof h == 44);
         return put(0, &h, 44);
     }
@@ -1698,11 +1702,45 @@ struct WaveFile {  // 16-bit WAV whose header is right after every write
         bytes += n;
         return true;
     }
+    void cut(unsigned to) {  // back to what it was after an earlier write, as far as the disk allows
+        FILE_END_OF_FILE_INFO end{};
+        end.EndOfFile.QuadPart = 44ll + (bytes = to);
+        SetFileInformationByHandle(file, FileEndOfFileInfo, &end, sizeof end);
+        header();
+    }
 };
 
-struct Tape final : Shared {
+// "What is playing" gives no packets while nothing plays. The silence is counted here, from the time stamps of the
+// packets (100 ns, the clock of ticks()). Each gap is measured from the sound before it, so no error adds up.
+struct Quiet {
+    static constexpr long long SECOND = 10000000;
+    int rate = RATE;
+    long long from = 0, filled = 0;  // the recording is complete up to `from`, and `filled` frames of silence after it
+    long long part = 0;              // of a frame, in SECOND-ths: what whole frames left over of the last gaps
+    void start(long long at) { from = at, filled = 0; }
+    long long end() const { return from + filled * SECOND / rate; }
+    void heard(long long at, int frames) {  // a packet that began at `at`
+        if (filled) {
+            const long long over = (at - from) * rate + part - filled * SECOND;
+            if (over >= 0 && over < SECOND) part = over;
+        }
+        start(at + frames * SECOND / rate);
+    }
+    int missing(long long until) {  // frames of silence to add so that the recording reaches `until`
+        long long n = ((until - from) * rate + part) / SECOND - filled;
+        // Stamps of packets that follow each other can be a little apart: under 10 ms that is not a gap
+        if (n <= (filled ? 0 : rate / 100)) return 0;
+        if (n > 10ll * rate) return start(until), 0;  // the computer slept: hours of silence help nobody
+        filled += n;
+        return int(n);
+    }
+};
+
+struct Tape : Shared {  // the tests replace the device and the clock
     HWND window;
-    Str folder, mic;
+    Str folder, mic;  // mic: the chosen device's name; a speaker when playing
+    int channels = 1, rate = RATE;
+    bool playing = false;  // record what is heard from a speaker, not a microphone
     // under the lock
     Str path, note, error, id;  // id: of the microphone as opened
     bool paused = false;
@@ -1714,8 +1752,20 @@ struct Tape final : Shared {
     WaveFile file;
     // of the thread
     std::vector<short> waiting;  // not written yet, at most a quarter of a second
+    Str opened;                  // Windows' id of the speaker being recorded
+    bool follows = false;        // it was taken because it is Windows' default
+
+    static constexpr long long PATIENCE = Quiet::SECOND * 3 / 2;  // for a disk that fails
+    long long failing = 0;  // saving has not worked since then; 0: it works
+    DWORD why = 0;          // Windows' reason for that
 
     ~Tape() override { CloseHandle(closed); }
+    void choose(const Str& microphone, const RecordOptions& options) {  // before launch()
+        playing = options.playing;
+        mic = playing ? options.output : microphone;
+        channels = options.stereo || playing ? 2 : 1;
+        rate = options.high_rate ? 48000 : RATE;
+    }
     void post() { if (!quit) PostMessageW(window, WM_AUDIO, AUDIO_RECORDER, 0); }
     void say(Str& where, const Str& text) {
         {
@@ -1736,7 +1786,8 @@ struct Tape final : Shared {
             FileTimeToSystemTime(&now, &utc);
             SystemTimeToTzSpecificLocalTime(nullptr, &utc, &t);
             swprintf(name, 40, L"\\%04d-%02d-%02d_%02d-%02d-%02d.wav", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-            if (file.create(folder + name, 1)) {
+            if (file.create(folder + name, channels, rate)) {
+                file.header();  // a whole file from the start, also if the first save fails
                 Guard g(lock);
                 path = folder + name;
                 return true;
@@ -1747,35 +1798,102 @@ struct Tape final : Shared {
             now = {next.LowPart, next.HighPart};
         }
     }
+    virtual bool write_header() { return file.header(); }
+    virtual bool flush() { return FlushFileBuffers(file.file); }
+    // A disk can fail for a moment: the sound then waits and goes with a later call. False: it has failed for PATIENCE,
+    // or the file is full, with Windows' reason in GetLastError. The file is a whole one either way.
     bool save() {
         if (waiting.empty()) return true;
-        bool ok = file.write(waiting.data(), int(waiting.size())) && file.header();
+        const unsigned before = file.bytes;
+        // A header that failed after its samples were written is tried once more before they are taken off again
+        if (file.write(waiting.data(), int(waiting.size())) && (write_header() || write_header())) {
+            waiting.clear();
+            failing = 0;
+            return true;
+        }
+        why = GetLastError();
+        file.cut(before);
+        if (!failing) failing = now();
+        if (why != ERROR_FILE_TOO_LARGE && now() - failing < PATIENCE) return true;
         waiting.clear();
-        return ok;
+        failing = 0;
+        SetLastError(why);
+        return false;
     }
-    bool take(const short* data, int n) {  // null: silence
+    bool save_all() {  // at the end, when no later call will come
+        for (int tries = 0;; tries++) {
+            if (!save()) return false;
+            if (!failing) return true;
+            if (tries == 15) return SetLastError(why), false;
+            Sleep(100);
+        }
+    }
+    bool take(const short* data, int n) {  // n frames; null: silence
         if (file.file == INVALID_HANDLE_VALUE && !create()) return false;
-        size_t start = waiting.size();
-        waiting.resize(start + size_t(n));
-        if (data) memcpy(&waiting[start], data, size_t(n) * 2);
+        const size_t start = waiting.size(), more = size_t(n) * size_t(channels);
+        waiting.resize(start + more);
+        if (data) memcpy(&waiting[start], data, more * 2);
         int most = 0;
         for (size_t i = start; i < waiting.size(); i++) most = std::max(most, abs(int(waiting[i])));
         {
             Guard g(lock);
-            for (int i = std::max(0, n - 2048); i < n; i++) recent[(frames + i) & 2047] = waiting[start + size_t(i)];
+            for (int i = std::max(0, n - 2048); i < n; i++) {  // for the display, as mono
+                const short* at = &waiting[start + size_t(i) * size_t(channels)];
+                recent[(frames + i) & 2047] = short((at[0] + at[channels - 1]) / 2);
+            }
             frames += n, peak = std::max(peak, std::min(most, 32767));
         }
-        return waiting.size() < RATE / 4 || save();
+        return waiting.size() < size_t(rate / 4 * channels) || save();
     }
+    bool silence(Quiet& quiet, long long until) {
+        for (int n = quiet.missing(until); n > 0; n -= rate / 4)
+            if (!take(nullptr, std::min(n, rate / 4))) return false;
+        return true;
+    }
+    virtual long long now() { return ticks(); }
+    // After a failure before anything was saved: the file, made by this recording, is removed if it holds no sound.
+    void discard_empty() {
+        LARGE_INTEGER size{};
+        Guard g(lock);
+        if (path.empty() || file.file == INVALID_HANDLE_VALUE || file.bytes) return;
+        const bool bare = GetFileSizeEx(file.file, &size) && size.QuadPart <= 44;
+        file.close();
+        if (bare && DeleteFileW(path.c_str())) path.clear();
+        else error += L". The unfinished file is left: " + path.substr(path.find_last_of(L'\\') + 1);
+    }
+    virtual ULONGLONG uptime() { return GetTickCount64(); }  // ms, for a microphone that gives nothing
+    // May the default speaker take the place of a named one that is missing? Not once the named one was being recorded.
+    bool stand_in() const { return opened.empty() || follows; }
     void run() override {
         ComThread com;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         Com<IAudioClient> client;
         Com<IAudioCaptureClient> capture;
-        ULONGLONG until = GetTickCount64() + 1500, last = 0, synced = GetTickCount64();
+        ULONGLONG until = GetTickCount64() + 1500, last = 0;
+        long long synced = now(), looked = synced, arrived = synced, flushing = 0;  // arrived: the last packet
+        Quiet quiet{rate};
         bool lost = false, resting = false;
-        waiting.reserve(RATE / 2);
+        waiting.reserve(size_t(rate / 2 * channels));
         for (bool ending = false; !ending;) {
+            if (failing) {  // try again, also while the device is being opened again
+                ULONGLONG held;
+                bool usable;
+                {
+                    Guard g(lock);
+                    held = std::exchange(since, 0);  // the file is in use: stop() must not close it now
+                    usable = file.file != INVALID_HANDLE_VALUE;
+                }
+                const bool gone = usable && !save();
+                const DWORD reason = GetLastError();
+                {
+                    Guard g(lock);
+                    since = held;
+                }
+                if (gone) {
+                    say(error, system_text(reason));
+                    break;
+                }
+            }
             if (!client) {
                 {
                     Guard g(lock);
@@ -1786,7 +1904,8 @@ struct Tape final : Shared {
                 if (!ok) {
                     capture.drop(), client.drop();
                     if (give_up(until)) {
-                        say(error, path.empty() ? L"no microphone. See Settings > Privacy" : L"the microphone stopped responding");
+                        say(error, playing ? path.empty() ? L"no speaker to record from" : L"the speaker stopped responding"
+                                           : path.empty() ? L"no microphone. See Settings > Privacy" : L"the microphone stopped responding");
                         break;
                     }
                     WaitForSingleObject(wake, 300);
@@ -1796,8 +1915,10 @@ struct Tape final : Shared {
                     Guard g(lock);
                     since = 0;
                 }
-                last = GetTickCount64();
-                if (lost && frames && note.empty()) say(note, L"The microphone dropped out for a moment; still recording");
+                last = uptime();
+                quiet.start(arrived = now());
+                if (lost && frames && note.empty())
+                    say(note, playing ? L"The speaker changed or dropped out; still recording" : L"The microphone dropped out for a moment; still recording");
             }
             WaitForSingleObject(wake, 50);
             ending = quit;  // what was heard until now still belongs to the recording
@@ -1807,19 +1928,37 @@ struct Tape final : Shared {
             while (SUCCEEDED(r = capture->GetNextPacketSize(&n)) && n) {
                 BYTE* data;
                 DWORD flags;
-                if (FAILED(r = capture->GetBuffer(&data, &n, &flags, nullptr, nullptr))) break;
-                last = GetTickCount64();
-                if (!resting && !full) full = !take(flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : reinterpret_cast<short*>(data), int(n));
+                UINT64 stamp = 0;
+                if (FAILED(r = capture->GetBuffer(&data, &n, &flags, nullptr, &stamp))) break;
+                last = uptime();
+                arrived = now();
+                if (!resting && !full) {
+                    long long at = static_cast<long long>(stamp);
+                    // A stamp marked as wrong, or one from the future, which would hide the quiet until then
+                    if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR || at > arrived + Quiet::SECOND / 10) at = quiet.end();
+                    full = (playing && !silence(quiet, at)) ||
+                           !take(flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : reinterpret_cast<short*>(data), int(n));
+                    quiet.heard(at, int(n));
+                }
                 if (full) flags = GetLastError();
                 capture->ReleaseBuffer(n);
                 if (full) SetLastError(flags);
             }
+            if (playing && resting) quiet.start(now());  // a pause is not filled
+            // The clock fills in only when nothing has arrived for a while: packets can come late, with old stamps
+            else if (playing && !full && SUCCEEDED(r) && now() - arrived >= Quiet::SECOND / 5)
+                full = !silence(quiet, now() - (ending || paused ? 0 : Quiet::SECOND / 5));
             if (!full && paused != resting) resting = paused, full = !save();
             if (full) {
                 say(error, system_text(GetLastError()));
                 break;
             }
-            if (FAILED(r) || GetTickCount64() - last > 1000) {  // sound arrives even in a pause, so the microphone is gone
+            if (playing && SUCCEEDED(r) && now() - looked > Quiet::SECOND) {
+                looked = now();
+                if (moved()) r = AUDCLNT_E_DEVICE_INVALIDATED;
+            }
+            // A microphone gives sound even in a pause, so if none comes it is gone. A speaker gives none when quiet.
+            if (FAILED(r) || (!playing && uptime() - last > 1000)) {
                 if (!save()) {
                     say(error, system_text(GetLastError()));
                     break;
@@ -1832,14 +1971,31 @@ struct Tape final : Shared {
                 lost = true, until = GetTickCount64() + 10000;
                 continue;
             }
-            if (GetTickCount64() - synced > 5000 && file.file != INVALID_HANDLE_VALUE) {
-                synced = GetTickCount64();
-                save();
-                FlushFileBuffers(file.file);
+            if (now() - synced > 5 * Quiet::SECOND && file.file != INVALID_HANDLE_VALUE) {
+                if (!save()) {
+                    say(error, system_text(GetLastError()));
+                    break;
+                }
+                if (failing) continue;
+                // Some network and virtual drives cannot be told to write through: that is no failure
+                const DWORD reason = flush() ? 0 : GetLastError();
+                if (!reason || reason == ERROR_INVALID_FUNCTION || reason == ERROR_NOT_SUPPORTED) synced = now(), flushing = 0;
+                else if (!flushing) flushing = now();
+                else if (now() - flushing >= PATIENCE) {
+                    say(error, system_text(reason));
+                    break;
+                }
             }
         }
         if (client) client->Stop();
-        if (!save() && error.empty()) say(error, system_text(GetLastError()));
+        bool usable;
+        {
+            Guard g(lock);
+            since = 0;
+            usable = file.file != INVALID_HANDLE_VALUE;
+        }
+        if (usable && !save_all() && error.empty()) say(error, system_text(GetLastError()));
+        if (!error.empty()) discard_empty();
         {
             Guard g(lock);
             file.close();
@@ -1847,21 +2003,32 @@ struct Tape final : Shared {
         }
         SetEvent(closed);  // letting go of the microphone can take long
     }
-    bool open(Com<IAudioClient>& client, Com<IAudioCaptureClient>& capture) {
+    virtual bool open(Com<IAudioClient>& client, Com<IAudioCaptureClient>& capture) {
         Com<IMMDeviceEnumerator> all;
         Com<IMMDevice> device;
         bool missing;
-        if (FAILED(all_devices(all)) || !pick_device(all.p, eCapture, mic, device, missing)) return false;
-        if (FAILED(open_client(device.p, 1, 16, 1000, client)) ||
+        if (FAILED(all_devices(all)) || !pick_device(all.p, playing ? eRender : eCapture, mic, device, missing) || (missing && !stand_in())) return false;
+        if (FAILED(open_client(device.p, channels, 16, 1000, client, rate, playing ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0)) ||
             FAILED(client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void**>(&capture))) || FAILED(client->Start())) return false;
         wchar_t* text = nullptr;
         if (SUCCEEDED(device->GetId(&text))) {
             Guard g(lock);
-            id = text;
+            (playing ? opened : id) = text;
         }
         CoTaskMemFree(text);
-        if (missing) say(note, L"Using the default microphone; not found: " + mic);
+        follows = mic.empty() || missing;
+        if (missing) say(note, (playing ? L"Using the default speaker; not found: " : L"Using the default microphone; not found: ") + mic);
         return true;
+    }
+    virtual bool moved() {  // Windows' default speaker is now another than the one being recorded
+        Com<IMMDeviceEnumerator> all;
+        Com<IMMDevice> device;
+        wchar_t* text = nullptr;
+        if (!follows || FAILED(all_devices(all)) || FAILED(all->GetDefaultAudioEndpoint(eRender, eConsole, &device)) ||
+            FAILED(device->GetId(&text))) return false;
+        bool other = opened != text;
+        CoTaskMemFree(text);
+        return other;
     }
 };
 
@@ -1872,9 +2039,10 @@ struct Recorder::Impl {
     bool stopped = false;
 };
 
-Recorder::Recorder(void* window, const Str& folder, const Str& mic, const RecordOptions&) : me(std::make_unique<Impl>()) {
+Recorder::Recorder(void* window, const Str& folder, const Str& mic, const RecordOptions& options) : me(std::make_unique<Impl>()) {
     me->t = new Tape;
-    me->t->window = static_cast<HWND>(window), me->t->folder = folder, me->t->mic = mic;
+    me->t->window = static_cast<HWND>(window), me->t->folder = folder;
+    me->t->choose(mic, options);
     me->t->launch();
 }
 
@@ -1936,7 +2104,7 @@ Str Recorder::error() const {
 
 double Recorder::seconds() const {
     Guard g(me->t->lock);
-    return double(me->t->frames) / RATE;
+    return double(me->t->frames) / me->t->rate;
 }
 
 int Recorder::take_peak() {
@@ -1960,18 +2128,19 @@ std::vector<Str> speakers() { return names(eRender); }
 namespace {
 
 // Gives the samples of start..end (end < 0: to the end) to use(), in pieces. soft: fades where it was cut.
-template <class F> bool read_part(Decoder& file, int channels, double start, double end, bool soft, F&& use) {
-    long long first = llround(start * RATE), total = end < 0 ? LLONG_MAX : llround(end * RATE) - first, done = 0;
+template <class F> bool read_part(Decoder& file, int channels, int rate, double start, double end, bool soft, F&& use) {
+    const int fade = rate / 200;  // 5 ms
+    long long first = llround(start * rate), total = end < 0 ? LLONG_MAX : llround(end * rate) - first, done = 0;
     float in[BLOCK * 2];
     short out[BLOCK * 2];
     if (!file.seek(first)) return true;
     while (done < total) {
         int n = file.read(in, int(std::min<long long>(BLOCK, total - done)));
         for (int i = 0; i < n * channels; i++) out[i] = to_short(in[i]);
-        if (soft && ((first && done < FADE) || done + n > total - FADE))
+        if (soft && ((first && done < fade) || done + n > total - fade))
             for (int i = 0; i < n * channels; i++) {
                 double at = double(done + i / channels);
-                out[i] = short(out[i] * std::min({1., first ? at / FADE : 1, (double(total) - 1 - at) / FADE}));
+                out[i] = short(out[i] * std::min({1., first ? at / fade : 1, (double(total) - 1 - at) / fade}));
             }
         done += n;
         if (n && !use(out, n * channels)) return false;
@@ -1980,19 +2149,32 @@ template <class F> bool read_part(Decoder& file, int channels, double start, dou
     return true;
 }
 
+// Is the file's sound at 48 kHz? Opus always says so, whatever it was made from, so it does not count.
+bool at_48k(const Str& path) {
+    FILE* f = open_file(path);
+    if (!f) return false;
+    const bool opus = sniff(f, path) == OGG && is_opus(f);
+    fclose(f);
+    auto raw = opus ? nullptr : open_raw(path);
+    return raw && raw->rate == 48000;
+}
+
 }  // namespace
 
 Str save_clip(const Str& source, double start, double end, bool remove, bool boost, Str& error, const Piece& piece) {
-    auto file = Decoder::open_piece(source, 2, piece);
-    if (file && file->source_channels() == 1) file = Decoder::open_piece(source, 1, piece);
+    const int rate = piece.first <= 0 && piece.last < 0 && at_48k(source) ? 48000 : RATE;  // a whole file keeps it
+    auto open = [&](int channels) { return rate == RATE ? Decoder::open_piece(source, channels, piece) : Decoder::open(source, channels, rate); };
+    auto file = open(2);
+    if (file && file->source_channels() == 1) file = open(1);
     if (!file) return error = aac_missing() ? L"Windows' Media Feature Pack is not installed" : L"the file cannot be read", Str();
     int channels = std::min(2, file->source_channels());
-    start = std::max(0., start);
+    start = std::clamp(start, 0., 1e9);  // seconds; far past any file, and still safe to count in frames
+    end = std::min(end, 1e9);
     auto samples = [&](auto&& use) {
         bool soft = remove || boost;
-        if (!remove) return read_part(*file, channels, start, end, soft, use);
-        return (start <= 0 || read_part(*file, channels, 0, start, soft, use)) &&
-               (end < 0 || read_part(*file, channels, end, -1, soft, use));
+        if (!remove) return read_part(*file, channels, rate, start, end, soft, use);
+        return (start <= 0 || read_part(*file, channels, rate, 0, start, soft, use)) &&
+               (end < 0 || read_part(*file, channels, rate, end, -1, soft, use));
     };
     double gain = 1;
     if (boost) {
@@ -2010,11 +2192,11 @@ Str save_clip(const Str& source, double start, double end, bool remove, bool boo
         Str own;
         for (wchar_t c : piece.name)
             if (c >= 32 && !wcschr(L"<>:\"/\\|?*", c) && own.size() < 150) own += c;
-        base = source.substr(0, name == Str::npos ? 0 : name + 1) + own;
+        if (!own.empty()) base = source.substr(0, name == Str::npos ? 0 : name + 1) + own;
     }
     Str stem = base + (remove ? L" cut" : L" clip"), part = stem + L"." + std::to_wstring(GetCurrentThreadId()) + L".part";
     WaveFile out;
-    if (!out.create(part, channels)) return error = system_text(GetLastError()), Str();
+    if (!out.create(part, channels, rate)) return error = system_text(GetLastError()), Str();
     bool ok = samples([&](short* s, int n) {
         if (gain != 1) for (int i = 0; i < n; i++) s[i] = short(std::clamp(lrint(s[i] * gain), -32768l, 32767l));
         return out.write(s, n);
@@ -2070,8 +2252,8 @@ struct Shape final : Shared {
         long long rate = raw->rate, at = 0, bucket = 0, edge = STEP * rate / SLOW;
         auto outline = std::make_unique<Reader>(std::move(raw), 1, 0);
         // The outline is made at the file's own rate, so the edges of the piece are converted to it
-        const long long skip = std::max(0ll, piece.first) * rate / RATE;
-        long long rest = piece.last < 0 ? LLONG_MAX : std::max(0ll, std::max(0ll, piece.last) * rate / RATE - skip);
+        const long long skip = std::clamp(piece.first, 0ll, FAR_FRAME) * rate / RATE;
+        long long rest = piece.last < 0 ? LLONG_MAX : std::max(0ll, std::clamp(piece.last, 0ll, FAR_FRAME) * rate / RATE - skip);
         if (skip && !outline->seek(skip)) rest = 0;
         std::vector<float> block(8192);
         float low = 1e9, high = -1e9;
@@ -2183,7 +2365,7 @@ void Wave::ask(double start, double end) {
     {
         Guard g(me->s->lock);
         if (me->s->failed) return;
-        me->s->asked++, me->s->want_from = std::max(0., start), me->s->want_to = end;
+        me->s->asked++, me->s->want_from = std::clamp(start, 0., 1e9), me->s->want_to = std::min(end, 1e9);
     }
     SetEvent(me->s->wake);
 }
