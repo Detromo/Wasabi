@@ -172,7 +172,7 @@ Invoke-Pool $stale $Jobs {
 $broken = @($stale | Where-Object { -not $_.ok } | ForEach-Object { $_.name })
 
 # Link. A program whose files did not all compile is named and left out; the others go on.
-$libs = @($opus) + @('ole32', 'oleaut32', 'oleacc', 'uuid', 'propsys', 'shell32', 'shlwapi', 'user32', 'advapi32', 'gdi32' | ForEach-Object { "-l$_" })
+$libs = @($opus) + @('ole32', 'oleaut32', 'oleacc', 'uuid', 'propsys', 'shell32', 'shlwapi', 'user32', 'advapi32', 'gdi32', 'ws2_32' | ForEach-Object { "-l$_" })
 $built = @()
 $links = @()
 foreach ($p in $usable) {
