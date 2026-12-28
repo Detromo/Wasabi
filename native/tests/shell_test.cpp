@@ -8,7 +8,7 @@
 using namespace check;
 
 static const Str PREFIX = L"Software\\WasabiTest-";
-static const wchar_t* const TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff"};
+static const wchar_t* const TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff", L".opus", L".cue"};
 
 // The value, or "<none>"; a value without data, as OpenWithProgids has, reads as "".
 static Str value(const Str& key, const wchar_t* name = L"") {

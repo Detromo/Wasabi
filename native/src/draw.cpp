@@ -253,7 +253,7 @@ void App::draw_title(HDC dc) {
     } else if (current >= 0) {
         const Track& t = list.at(current);
         title = t.label();
-        Str kind = t.path.substr(t.path.rfind(L'.') + 1);
+        Str kind = t.audio().empty() ? Str(L"cue") : t.audio().substr(t.audio().rfind(L'.') + 1);
         CharUpperW(kind.data());
         info = kind + L"   " + clock_text(t.seconds);
         if ((from >= 0 || to >= 0) && !set.cut) info = exact(std::max(0.0, from)) + L" to " + exact(to);

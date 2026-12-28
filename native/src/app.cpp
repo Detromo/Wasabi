@@ -1,6 +1,7 @@
 // Start, Windows messages and everything the buttons and keys do.
 #define _WIN32_WINNT 0x0A00
 #include "app.h"
+#include "cue.h"
 #include <windowsx.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -10,6 +11,7 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <cwctype>
+#include <map>
 
 // The C++ library's name decoder is only for crash messages; without it the program is 134 KB smaller.
 extern "C" char* __cxa_demangle(const char*, char*, size_t*, int* status) {
@@ -36,17 +38,27 @@ static bool is_folder(const Str& p) {
 }
 static bool is_list(const Str& p) {
     size_t dot = p.rfind(L'.');
-    return dot != Str::npos && (same(p.substr(dot), L".m3u") || same(p.substr(dot), L".m3u8"));
+    return dot != Str::npos && (same(p.substr(dot), L".m3u") || same(p.substr(dot), L".m3u8") || same(p.substr(dot), L".pls"));
+}
+// What messages call a track: a cue track has no file name of its own
+static Str called(const Track& t) { return t.piece() ? t.label() : file_name(t.path); }
+static bool on_network(const Str& path) { return !path.compare(0, 2, L"\\\\") || GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE; }
+static void add_gains(Tags& tags, const Tags& file) {  // gain from the sound file where a cue sheet says nothing
+    for (float Tags::*field : {&Tags::gain, &Tags::peak, &Tags::album_gain, &Tags::album_peak})
+        if (std::isnan(tags.*field)) tags.*field = file.*field;
 }
 
 // ---- playback
 
-Source App::source(TrackId id, int number) {
+Source App::source(TrackId id, int number) {  // of a cue track that was resolved; if not, a file that cannot be read
     Track& t = list.at(id);
-    if (!t.scanned && set.replaygain) t.tags = read_tags(t.path);
+    if (!t.scanned && set.replaygain) {
+        if (!t.piece()) t.tags = read_tags(t.path);
+        else add_gains(t.tags, read_tags(t.file));
+    }
     float gain = set.replaygain && !std::isnan(t.tags.gain) ? t.tags.gain : 0;
     if (gain > 0) gain = std::isnan(t.tags.peak) || t.tags.peak <= 0 ? 0 : std::max(0.f, std::min(gain, -20 * std::log10(t.tags.peak)));
-    return {number, t.path, gain};
+    return {number, t.audio(), gain, piece_of(t)};
 }
 
 Sound App::sound() const {
@@ -69,8 +81,11 @@ void App::play(TrackId id, double at, bool paused, bool by_user) {
         failures = 0;
         list.reshuffle(id);
     }
+    list.resolve(id);  // a cue track whose sheet was not read yet
     current = id;
+    keep_last = false;
     cut_show(id);
+    cut_check();
     if (by_user && !at && id == resume) at = resume_at;
     resume = -1;
     if (!at) at = set.cut && cursor ? cursor : std::max(0.0, from);
@@ -86,7 +101,8 @@ void App::play(TrackId id, double at, bool paused, bool by_user) {
 // Tell the player what comes after this track, so that it can join them without a gap.
 void App::plan_next() {
     next = !playing || stop_after || from >= 0 || to >= 0 ? -1 : list.step(current, 1, true, true);
-    if (next >= 0 && list.at(next).seconds == UNREADABLE) next = -1;
+    // A cue track whose sheet is not read yet waits for the scan: reading it here could hold up the window
+    if (next >= 0 && (list.at(next).seconds == UNREADABLE || list.at(next).audio().empty())) next = -1;
     if (next < 0) return player->queue_next(nullptr);
     Source s = source(next, next_token = ++token);
     player->queue_next(&s);
@@ -128,14 +144,27 @@ void App::audio_event(WPARAM event, int number) {
     if (event == AUDIO_NO_DEVICE) say(L"Cannot play: no working speaker or headphones");
     else if (event == AUDIO_END) {
         failures = 0;
-        if (!stop_after) following = list.step(current, 1, true);
+        if (!stop_after) following = readable(list.step(current, 1, true));
         else say(L"Stopped after this track");
     } else {
         failures++;
-        say(L"Skipped, cannot read: " + file_name(list.at(current).path));
-        if (failures < int(list.tracks.size())) following = list.step(current, 1, false);
+        say(L"Skipped, cannot read: " + called(list.at(current)));
+        if (failures < int(list.tracks.size())) following = readable(list.step(current, 1, false));
     }
     following >= 0 ? follow(following) : stop();
+}
+
+// A cue row whose sheet is not read yet is read here. One that cannot be is passed, and so is one on a network drive:
+// reading those could hold up the window, row after row.
+TrackId App::readable(TrackId id) {
+    for (size_t passed = 0; id >= 0; passed++) {
+        if (list.at(id).audio().empty() && !on_network(list.at(id).path)) list.resolve(id);
+        if (!list.at(id).audio().empty()) break;
+        if (passed >= list.tracks.size()) return -1;
+        say(L"Skipped, cannot read: " + called(list.at(id)));
+        id = list.step(id, 1, false);
+    }
+    return id;
 }
 
 // Move on to another track; the selection comes along if it was on the old one.
@@ -397,7 +426,10 @@ void App::save(bool remove) {
     if (recorder || cut_track < 0 || (from < 0 && to < 0))
         return say(recorder ? L"Locked while recording" : L"Mark a section first: I = start, O = end");
     if (saving) return say(L"Still saving the last one");
-    Str path = list.at(cut_track).path;
+    list.resolve(cut_track);
+    const Track& t = list.at(cut_track);
+    Str path = t.path, file = t.audio();
+    Piece piece = piece_of(t);
     double start = std::max(0.0, from), finish = to;
     auto times = carry_over(marks->of(path), start, finish, remove);
     for (auto& t : savers) t.join();
@@ -405,7 +437,7 @@ void App::save(bool remove) {
     saving = true;
     savers.emplace_back([=, this, boost = set.boost] {
         auto* done = new Saved{{}, {}, UNKNOWN, times};
-        done->path = save_clip(path, start, finish, remove, boost, done->error);
+        done->path = save_clip(file, start, finish, remove, boost, done->error, piece);
         if (!done->path.empty()) done->seconds = file_seconds(done->path);
         if (!PostMessageW(window, WM_SAVED, 0, LPARAM(done))) delete done;
     });
@@ -559,36 +591,132 @@ void App::refilter(TrackId id) {
 }
 void App::after_list(TrackId id) {
     refilter(id);
+    if (cut_check() && playing && current == cut_track) play(current, player->seconds(), player->paused(), false);
     plan_next();
     dirty_all();
     scan();
     if (set.own_list) keep_lists();
 }
 void App::edited() {
-    if (list.folder.empty()) set.own_list = true;
+    if (list.folder.empty()) set.own_list = true, away = false;
 }
 void App::keep_lists() {
     Str error, queued = data + L"\\queue.m3u8";
-    if (set.own_list) list.write_m3u(data + L"\\list.m3u8", list.tracks, error);
-    if (list.queue.empty()) DeleteFileW(queued.c_str());
-    else list.write_m3u(queued, list.queue, error);
+    if (set.own_list && !away) list.write_m3u(data + L"\\list.m3u8", list.tracks, error);
+    if (list.queue.empty() && queue_waiting.empty()) DeleteFileW(queued.c_str());
+    else if (list.write_m3u(queued, list.queue, error) && !queue_waiting.empty()) {
+        std::string more;
+        for (const Str& path : queue_waiting) {
+            int size = WideCharToMultiByte(CP_UTF8, 0, path.data(), int(path.size()), nullptr, 0, nullptr, nullptr);
+            size_t at = more.size();
+            more.resize(at + size_t(size));
+            WideCharToMultiByte(CP_UTF8, 0, path.data(), int(path.size()), more.data() + at, size, nullptr, nullptr);
+            more += "\r\n";
+        }
+        HANDLE file = CreateFileW(queued.c_str(), FILE_APPEND_DATA, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        DWORD done;
+        WriteFile(file, more.data(), DWORD(more.size()), &done, nullptr);
+        CloseHandle(file);
+    }
+}
+// Puts these back in the queue, in this order. A folder's cue sheet that there was no time for is read now, unless it is
+// on a network drive; what still cannot be matched is kept aside, so that it is written again and not lost.
+bool App::requeue(const std::vector<Str>& paths, const Str& also) {
+    auto row = [&](const Str& path) {
+        for (TrackId id : list.tracks) if (same(list.at(id).path, path)) return id;
+        return -1;
+    };
+    auto unread = [&](const Str& path, Str& cue) {  // a track of a sheet in this folder that there was no time for
+        int number;
+        if (!list.sheets_left || list.folder.empty() || !split_cue_path(path, cue, number) || row(path) >= 0) return false;
+        Str start = list.folder.back() == L'\\' ? list.folder : list.folder + L"\\";
+        return same(cue.substr(0, start.size()), start);
+    };
+    std::vector<Str> wanted = paths, read;
+    wanted.push_back(also);
+    bool added = false;
+    Str cue;
+    for (const Str& path : wanted) {
+        if (!unread(path, cue) || on_network(cue) || std::find(read.begin(), read.end(), cue) != read.end()) continue;
+        read.push_back(cue);
+        if (list.add(cue) < 0) continue;
+        added = true;
+        // As in a folder that was read in time: the sheet's tracks take the place of the file, unless sound comes before them
+        std::map<Str, std::pair<int, int>> files;  // tracks in it, and where the first starts
+        for (TrackId id : of_sheet(cue)) {
+            const Track& t = list.at(id);
+            auto [at, fresh] = files.try_emplace(t.file, 0, t.from);
+            at->second.first++, at->second.second = std::min(at->second.second, t.from);
+        }
+        for (auto& [file, about] : files)
+            if (TrackId whole = row(file); about.first > 1 && about.second <= 3 * 75 && whole >= 0 && whole != current) list.remove(whole);
+    }
+    list.queue.clear();
+    queue_waiting.clear();
+    for (const Str& path : paths) {
+        TrackId id = row(path);
+        if (id >= 0) list.queue.push_back(id);
+        else if (unread(path, cue)) queue_waiting.push_back(path);
+    }
+    return added;
 }
 
 void App::open_folder(const Str& folder) {
     Str error;
     if (!list.tracks.empty() && !same(folder, list.folder)) remember();  // Ctrl+Z also brings back the list this one replaces
-    if (!list.load(folder, error) && !same(folder, out)) say(L"Cannot open the folder: " + error);
-    set.folder = same(folder, out) ? L"" : folder;
-    set.list_file.clear();
-    set.own_list = false;
+    bool again = same(folder, list.folder);
+    std::vector<Str> queued;  // read again: a changed sheet that there is no time for must not lose its queued tracks
+    if (again) {
+        for (TrackId id : list.queue) queued.push_back(list.at(id).path);
+        queued.insert(queued.end(), queue_waiting.begin(), queue_waiting.end());
+    }
+    Playlist fresh = list;
+    if (!fresh.load(folder, error)) {  // read again and not there: keep what is listed and queued
+        if (again && !list.tracks.empty()) return say(L"Cannot open the folder: " + error);
+        if (!same(folder, out)) say(L"Cannot open the folder: " + error);
+    }
+    list = std::move(fresh);
+    if (!away || !again) {
+        if (away) queue_waiting.clear();
+        away = false;
+        set.folder = same(folder, out) ? L"" : folder;
+        set.list_file.clear();
+        set.own_list = false;
+        if (again) requeue(queued, L"");
+    }
     after_list();
+    if (list.sheets_left) say(L"Some cue sheets were not read");
+}
+
+std::vector<TrackId> App::of_sheet(const Str& cue) {
+    std::vector<TrackId> out;
+    Str start = cue + L"|";
+    for (TrackId id : list.tracks) {
+        const Str& path = list.at(id).path;
+        if (path.size() > start.size() && same(path.substr(0, start.size()), start)) out.push_back(id);
+    }
+    return out;
+}
+Str App::sheet_problem(const std::vector<Str>& paths) {
+    Str error;
+    for (auto& path : paths)
+        if (is_cue(path) && of_sheet(path).empty()) {
+            read_cue(path, error);  // only to learn why
+            if (!error.empty()) break;
+        }
+    return error;
 }
 
 bool App::open_list(const Str& path) {
     Str error;
-    Kept was{list.tracks, list.folder, list.file, set.list_file, set.own_list, true};
-    if (!list.load_m3u(path, error)) return say(L"Cannot open the playlist: " + error), false;
-    undone = std::move(was);
+    Playlist fresh = list;  // put together aside, as in open_files
+    if (!fresh.load_m3u(path, error)) return say(L"Cannot open the playlist: " + error), false;
+    if (fresh.tracks.empty()) return say(L"No music in there"), false;
+    remember();
+    list = std::move(fresh);
+    if (away) queue_waiting.clear();
+    away = false;
     set.list_file = list.file;
     set.own_list = false;
     return true;
@@ -601,24 +729,40 @@ void App::open_files(std::vector<Str> paths) {
     if (is_list(paths[0])) {
         if (!open_list(paths[0])) return;
     } else if (paths.size() == 1 && is_folder(paths[0])) open_folder(paths[0]);
-    else if (paths.size() == 1) {
+    else if (paths.size() == 1 && !is_cue(paths[0])) {
         if (!is_audio(paths[0])) return say(L"Cannot play this kind of file");
+        if (GetFileAttributesW(paths[0].c_str()) == INVALID_FILE_ATTRIBUTES) return say(L"Cannot find that file");
         auto look_up = [&] {
             for (TrackId id : list.tracks)
                 if (same(list.at(id).path, paths[0])) first = id;
+            // Cue rows stand for the file only in its own folder: a list of one's own may hold just some of them
+            if (first >= 0 || !same(list.folder, folder_of(paths[0]))) return;
+            for (TrackId id : list.tracks) {  // listed as cue tracks: the first of them
+                const Track& t = list.at(id);
+                if (t.piece() && same(t.file, paths[0]) && (first < 0 || t.from < list.at(first).from)) first = id;
+            }
         };
         look_up();
         if (first < 0 && !same(list.folder, folder_of(paths[0]))) open_folder(folder_of(paths[0])), look_up();
         if (first < 0) first = list.add(paths[0]), edited();
-    } else {
+    } else {  // a cue sheet, or several files: a list of their own
+        Playlist fresh = list;  // put together aside: if nothing in there can be used, nothing changes
+        fresh.folder = fresh.file = L"";
+        fresh.tracks.clear();
+        fresh.queue.clear();
+        fresh.add_all(paths);
+        if (fresh.tracks.empty()) {
+            Str error;
+            for (auto& path : paths)
+                if (error.empty() && is_cue(path)) read_cue(path, error);  // only to learn why
+            return say(error.empty() ? Str(L"No music in there") : error);
+        }
         remember();
-        list.folder = list.file = L"";
-        list.tracks.clear();
-        list.queue.clear();
-        list.add_all(paths);
+        list = std::move(fresh);
         set.list_file.clear();
         edited();
     }
+    Str problem_of_sheet = sheet_problem(paths);
     SetWindowTextW(find_box, L"");
     if (first < 0 && !list.tracks.empty()) first = list.tracks[0];
     after_list(first);
@@ -627,46 +771,118 @@ void App::open_files(std::vector<Str> paths) {
     cursor = 0;
     resume = -1;
     play(first);
+    if (!problem_of_sheet.empty()) say(problem_of_sheet);
 }
 
-// Read missing lengths and tags in the background, the current track first.
-struct Scanned { bool last; std::shared_ptr<bool> quit; struct One { TrackId id; double seconds; Tags tags; }; std::vector<One> all; };
-void App::stop_scan() {
-    if (scan_quit) *scan_quit = true;
-    if (scanner.joinable()) scanner.join();
+// Read missing lengths and tags in the background, the current track first and then the one after it. Cue sheets that
+// were not read with the list are read here, so that the window does not wait for them.
+struct Scanned {
+    bool last;
+    std::shared_ptr<Scan> scan;
+    struct One {
+        TrackId id;
+        double seconds = UNREADABLE;
+        Tags tags{};  // of the sound file
+        CueTrack cue{};  // cue.file: what a sheet that was read just now says
+        int64_t modified = 0;
+    };
+    std::vector<One> all;
+};
+static int64_t written(const Str& file) {
+    WIN32_FILE_ATTRIBUTE_DATA about;
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &about)) return 0;
+    return int64_t(uint64_t(about.ftLastWriteTime.dwHighDateTime) << 32 | about.ftLastWriteTime.dwLowDateTime);
+}
+void App::stop_scan(DWORD wait) {
+    if (!scanner.joinable()) return;
+    __atomic_store_n(&scanning->quit, true, __ATOMIC_RELAXED);
+    if (WaitForSingleObject(scanning->done, wait) == WAIT_OBJECT_0) scanner.join();
+    else scanner.detach();  // waiting for a drive that is away: it ends by itself, and what it sends is dropped
 }
 void App::scan() {
-    stop_scan();
-    std::vector<std::pair<TrackId, Str>> todo;
-    for (TrackId id : list.tracks)
-        if (!list.at(id).scanned) todo.emplace_back(id, list.at(id).path);
+    stop_scan(0);
+    struct Todo { TrackId id; Str path, file; int from, to; };
+    std::vector<Todo> todo;
+    for (TrackId id : list.tracks) {
+        const Track& t = list.at(id);
+        if (!t.scanned || t.audio().empty()) todo.push_back({id, t.path, t.audio(), t.from, t.to});
+    }
     if (todo.empty()) return;
-    std::stable_partition(todo.begin(), todo.end(), [&](auto& t) { return t.first == current; });
-    scan_quit = std::make_shared<bool>(false);
-    scanner = std::thread([todo = std::move(todo), quit = scan_quit, window = window] {
+    TrackId after = current >= 0 ? list.step(current, 1, true, true) : -1;
+    std::stable_partition(todo.begin(), todo.end(), [&](auto& t) { return t.id == current || t.id == after; });
+    scanning = std::make_shared<Scan>();
+    scanner = std::thread([todo = std::move(todo), scan = scanning, window = window] {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        auto* batch = new Scanned{false, quit, {}};
+        std::map<Str, std::vector<CueTrack>> sheets;  // each is read once
+        std::map<Str, std::pair<double, Tags>> files;  // each sound file of cue tracks is measured once
+        auto stopped = [&] { return __atomic_load_n(&scan->quit, __ATOMIC_RELAXED); };
+        auto* batch = new Scanned{false, scan, {}};
         ULONGLONG sent = GetTickCount64();
-        for (size_t i = 0; i < todo.size() && !__atomic_load_n(quit.get(), __ATOMIC_RELAXED); i++) {
-            batch->all.push_back({todo[i].first, file_seconds(todo[i].second), read_tags(todo[i].second)});
+        for (size_t i = 0; i < todo.size() && !stopped(); i++) {
+            const Todo& t = todo[i];
+            Scanned::One one{t.id};
+            Str cue;
+            int number, from = t.from, to = t.to;
+            if (!split_cue_path(t.path, cue, number)) {
+                one.seconds = file_seconds(t.file);
+                one.tags = read_tags(t.file);
+            } else {
+                Str file = t.file;
+                if (file.empty()) {
+                    auto sheet = sheets.find(cue);
+                    if (sheet == sheets.end()) {
+                        Str error;
+                        sheet = sheets.emplace(cue, read_cue(cue, error)).first;
+                    }
+                    for (const CueTrack& c : sheet->second)
+                        if (c.number == number) one.cue = c;
+                    file = one.cue.file, from = one.cue.from, to = one.cue.to;
+                    if (file.empty()) scan->lost = true;
+                    else one.modified = std::max(written(cue), written(file));
+                }
+                if (!file.empty()) {
+                    auto known = files.find(file);
+                    if (known == files.end()) known = files.emplace(file, std::make_pair(file_seconds(file), read_tags(file))).first;
+                    double all = known->second.first, start = from / 75.0;
+                    if (start < all) one.seconds = (to < 0 ? all : std::min(all, to / 75.0)) - start;  // else past its end
+                    one.tags = known->second.second;
+                }
+            }
+            batch->all.push_back(std::move(one));
             if (GetTickCount64() - sent > 250 && i + 1 < todo.size()) {
                 if (!PostMessageW(window, WM_SCANNED, 0, LPARAM(batch))) delete batch;
-                batch = new Scanned{false, quit, {}};
+                batch = new Scanned{false, scan, {}};
                 sent = GetTickCount64();
             }
         }
-        batch->last = !__atomic_load_n(quit.get(), __ATOMIC_RELAXED);
+        batch->last = !stopped();
         if (!PostMessageW(window, WM_SCANNED, 0, LPARAM(batch))) delete batch;
+        SetEvent(scan->done);
     });
 }
 void App::scanned(void* result) {
     std::unique_ptr<Scanned> batch(static_cast<Scanned*>(result));
+    if (__atomic_load_n(&batch->scan->quit, __ATOMIC_RELAXED)) return;  // another scan has taken over
+    bool cue_tracks = false;
     for (auto& one : batch->all) {
         Track& t = list.at(one.id);
-        if (t.seconds < 0) t.seconds = one.seconds;
-        t.tags = std::move(one.tags);
+        if (!t.piece()) {
+            if (t.seconds < 0) t.seconds = one.seconds;
+            t.tags = std::move(one.tags);
+        } else {
+            cue_tracks = true;
+            if (t.file.empty() && !one.cue.file.empty()) {  // as Playlist::resolve would have
+                Tags before = t.tags;
+                t.file = one.cue.file, t.from = one.cue.from, t.to = one.cue.to, t.modified = one.modified;
+                t.tags = one.cue.tags;
+                add_gains(t.tags, before);
+            }
+            add_gains(t.tags, one.tags);
+            t.seconds = one.seconds;
+        }
         t.scanned = true;
     }
+    if (batch->last && batch->scan->lost && told_lost != list.tracks) told_lost = list.tracks, say(L"Some cue sheets could not be read");
     if (batch->last && sort_later >= 0 && list.folder.empty() && !edit) {
         int how = sort_later;
         sort_later = -1;
@@ -678,6 +894,8 @@ void App::scanned(void* result) {
         if (chosen < row || chosen >= row + room()) scroll(row - top_row);
         plan_next();
     }
+    if (cue_tracks && playing && next < 0) plan_next();  // the one after may have been waiting for its sheet
+    cut_check();  // its sheet may have been read just now
     name_window();
     if (open(Panel::Playlist)) dirty(rows_area());
     dirty_live();
@@ -685,21 +903,34 @@ void App::scanned(void* result) {
 }
 
 bool App::busy(TrackId id) {
-    if (!recorder || !same(list.at(id).path, recorder->path())) return false;
+    if (!recorder || !same(list.at(id).audio(), recorder->path())) return false;
     say(L"That file is being recorded");
     return true;
 }
-// Let go of a file so that Windows allows changing it.
+bool App::refused(const std::vector<TrackId>& ids) {
+    for (TrackId id : ids) {
+        const Track& t = list.at(id);
+        if (!t.piece()) continue;
+        Str whole = t.file.empty() ? Str(L"a cue sheet") : file_name(t.file);
+        if (whole.size() > 30) whole = whole.substr(0, 29) + L"\u2026";  // the end of the message must show
+        say(L"Part of " + whole + L". Ctrl+Del takes it off the list");
+        return true;
+    }
+    return false;
+}
+// Let go of a file so that Windows allows changing it. Cue tracks of it hold it too.
 App::Released App::release(TrackId id) {
-    stop_scan();
-    if (cut_track == id) cut_unload();
-    if (next == id) {
+    stop_scan(1000);
+    Str file = list.at(id).audio();
+    auto holds = [&](TrackId other) { return other == id || (other >= 0 && same(list.at(other).audio(), file)); };
+    Released was;
+    if (wave && holds(cut_track)) cut_unload(), was.cut = true;
+    if (next >= 0 && holds(next)) {
         player->queue_next(nullptr);
         next = -1;
     }
-    Released was;
-    if (playing && current == id) {
-        was = {player->seconds(), player->paused()};
+    if (playing && holds(current)) {
+        was = {player->seconds(), player->paused(), was.cut, current};
         halt(true);
     }
     return was;
@@ -774,17 +1005,21 @@ void App::toggle_queue(const std::vector<TrackId>& ids) {  // in, or out if all 
     plan_next();
     dirty_all();
 }
-void App::add_files(const std::vector<Str>& paths) {
+void App::add_files(const std::vector<Str>& paths, Str* problem) {
     size_t before = list.tracks.size();
     Kept last = undone;
     remember();
     list.add_all(paths);
-    if (list.tracks.size() == before) return undone = std::move(last), say(paths.empty() ? L"" : L"Nothing new to add");
+    Str error = sheet_problem(paths);
+    if (problem) *problem = error;
+    if (list.tracks.size() == before)
+        return undone = std::move(last), say(!error.empty() ? error : Str(paths.empty() ? L"" : L"Nothing new to add"));
     set.list_file = list.file;
     edited();
     after_list();
     size_t count = list.tracks.size() - before;
-    say(L"Added " + std::to_wstring(count) + (count == 1 ? L" file" : L" files"));
+    say(!error.empty() ? error : list.sheets_left ? Str(L"Some cue sheets were not read")
+        : L"Added " + std::to_wstring(count) + (count == 1 ? L" file" : L" files"));
 }
 // 0 name, 1 date, 2 title, 3 folder, 4 turn round, 5 mix, 6 album. A folder stays sorted; other lists are put in order once.
 void App::sort_list(int how) {
@@ -822,7 +1057,7 @@ void App::drop_missing() {
 }
 void App::rename() {
     TrackId id = selected();
-    if (id < 0 || !open(Panel::Playlist) || busy(id)) return;
+    if (id < 0 || !open(Panel::Playlist) || refused({id}) || busy(id)) return;
     choose(chosen);
     Box area = rows_area();
     int left = u(area.x + skin().rows.pad) + art.measure(L"000. ", skin().row_size, Face::Row);
@@ -875,15 +1110,17 @@ void App::finish_edit() {
         edited();
     }
     if (!path.empty()) after_list(id);
-    if (was.at >= 0) play(id, was.at, was.paused, false);
-    if (cut_track == id) cut_load();
+    // A cue track of the renamed file cannot go on: its sheet still has the old name
+    if (was.at >= 0 && (was.track == id || path.empty())) play(was.track, was.at, was.paused, false);
+    else if (was.at >= 0) show();
+    if (was.cut) cut_load();
     plan_next();
     scan();
     dirty_all();
 }
 void App::erase() {
     auto ids = picks();
-    if (ids.empty() || !open(Panel::Playlist)) return;
+    if (ids.empty() || !open(Panel::Playlist) || refused(ids)) return;
     for (TrackId id : ids) if (busy(id)) return;
     Str what = ids.size() == 1 ? L"Move this file to the Recycle Bin?\n\n" + file_name(list.at(ids[0]).path)
         : L"Move these " + std::to_wstring(ids.size()) + L" files to the Recycle Bin?\n\n" + file_name(list.at(ids[0]).path) + L"\n" + file_name(list.at(ids[1]).path)
@@ -901,13 +1138,14 @@ void App::erase() {
         for (int tries = 0; tries < 10 && !(gone = recycle(window, path)); tries++) Sleep(50);
         if (!gone) {
             failed = path, after = id;
-            if (was.at >= 0) play(id, was.at, was.paused, false);
-            if (cut_track == id) cut_load();
+            if (was.at >= 0) play(was.track, was.at, was.paused, false);
+            if (was.cut) cut_load();
             break;
         }
         marks->put(path, {});
         if (current == id) current = -1;
         if (cut_track == id) cut_show(-1);
+        else if (was.cut) cut_load();
         list.remove(id);
         done++;
     }
@@ -928,7 +1166,7 @@ static Str pick(HWND owner, bool folder, bool save, const Str& start) {
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : 0));
     if (!folder) {
-        COMDLG_FILTERSPEC kinds[] = {{L"Playlists", L"*.m3u8;*.m3u"}};
+        COMDLG_FILTERSPEC kinds[] = {{L"Playlists", save ? L"*.m3u8;*.m3u" : L"*.m3u8;*.m3u;*.pls;*.cue"}};
         dialog->SetFileTypes(1, kinds);
         dialog->SetDefaultExtension(L"m3u8");
     }
@@ -954,19 +1192,20 @@ void App::add_from_explorer(const std::vector<Str>& paths) {
         for (TrackId id : list.tracks) if (same(list.at(id).path, path)) return id;
         return -1;
     };
-    for (auto& path : paths) if (is_folder(path) || (is_audio(path) && look_up(path) < 0)) fresh.push_back(path);
-    if (!fresh.empty()) add_files(fresh);
+    for (auto& path : paths) if (is_folder(path) || is_cue(path) || (is_audio(path) && look_up(path) < 0)) fresh.push_back(path);
+    Str error;
+    if (!fresh.empty()) add_files(fresh, &error);
     std::vector<TrackId> ids;
     for (auto& path : paths) {
-        TrackId id = look_up(path);
-        if (id >= 0 && std::find(list.queue.begin(), list.queue.end(), id) == list.queue.end()) ids.push_back(id);
+        for (TrackId id : is_cue(path) ? of_sheet(path) : std::vector<TrackId>{look_up(path)})
+            if (id >= 0 && std::find(list.queue.begin(), list.queue.end(), id) == list.queue.end()) ids.push_back(id);
     }
     if (ids.empty()) return;
     if (!playing && list.queue.empty()) select(ids[0]), ids.erase(ids.begin());  // Play starts with this one
     list.queue.insert(list.queue.end(), ids.begin(), ids.end());
     plan_next();
     dirty_all();
-    say(paths.size() == 1 ? L"Added " + file_name(paths[0]) : L"Added " + std::to_wstring(paths.size()) + L" files");
+    say(!error.empty() ? error : paths.size() == 1 ? L"Added " + file_name(paths[0]) : L"Added " + std::to_wstring(paths.size()) + L" files");
 }
 
 static std::vector<Str> pick_files(HWND owner, const Str& start) {
@@ -976,7 +1215,7 @@ static std::vector<Str> pick_files(HWND owner, const Str& start) {
     DWORD options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST);
-    COMDLG_FILTERSPEC kinds[] = {{L"Audio files", L"*.wav;*.mp3;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.aif;*.aiff"}};
+    COMDLG_FILTERSPEC kinds[] = {{L"Audio files and cue sheets", L"*.wav;*.mp3;*.flac;*.ogg;*.opus;*.m4a;*.aac;*.wma;*.aif;*.aiff;*.cue"}};
     dialog->SetFileTypes(1, kinds);
     IShellItem* item = nullptr;
     if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
@@ -1010,7 +1249,7 @@ void App::list_menu() {
     add(menu, 3, L"Recordings folder", same(list.folder, out));
     add_line(menu);
     add(menu, 4, L"Play selected next\tQ", false, id >= 0);
-    add(menu, 5, L"Clear the queue", false, !list.queue.empty());
+    add(menu, 5, L"Clear the queue", false, !list.queue.empty() || !queue_waiting.empty());
     add_line(menu);
     bool kept = !list.folder.empty();  // a folder stays sorted like this; another list is sorted once
     HMENU order = CreatePopupMenu();
@@ -1042,6 +1281,7 @@ void App::list_menu() {
         case 1:
             path = pick(window, false, false, start);
             if (path.empty()) return;
+            if (is_cue(path)) return open_files({path});
             if (!open_list(path)) return;
             SetWindowTextW(find_box, L"");
             return after_list();
@@ -1055,7 +1295,7 @@ void App::list_menu() {
             return say(L"Saved " + file_name(path));
         case 3: return open_folder(out);
         case 4: return key('Q', false);
-        case 5: list.queue.clear(); plan_next(); return dirty_all();
+        case 5: list.queue.clear(); queue_waiting.clear(); plan_next(); return dirty_all();
     }
 }
 void App::row_menu() {
@@ -1090,7 +1330,9 @@ void App::row_menu() {
         drop_row = choice == 6 ? chosen - 1 : chosen + 2;
         drop_rows();
     } else if (choice == 8) {
-        Str args = L"/select,\"" + list.at(id).path + L"\"";
+        const Track& t = list.at(id);  // a sheet that is not read yet: the sheet itself, without waiting for it
+        Str file = t.audio().empty() ? t.path.substr(0, t.path.find(L'|')) : t.audio();
+        Str args = L"/select,\"" + file + L"\"";
         ShellExecuteW(window, nullptr, L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     } else if (choice == 9) choose_all();
     else if (choice == 10) undo();
@@ -1745,14 +1987,16 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
 void App::close() {
     if (!player) return;
     TrackId last = resume >= 0 ? resume : current;
-    set.last_file = last >= 0 ? list.at(last).path : L"";
-    set.last_at = int(std::clamp(resume >= 0 ? resume_at : playing ? player->seconds() : 0.0, 0.0, 2e6) * 1000);
+    if (!keep_last) {
+        set.last_file = last >= 0 ? list.at(last).path : L"";
+        set.last_at = int(std::clamp(resume >= 0 ? resume_at : playing ? player->seconds() : 0.0, 0.0, 2e6) * 1000);
+    }
     keep_lists();
     media_state(window, MediaState::Off, L"", L"", L"");
     if (recorder) recorder->stop();
     recorder.reset();
     halt(true);
-    stop_scan();
+    stop_scan(2000);
     cut_unload();
     for (auto& t : savers) t.join();  // closing lets a clip finish
     savers.clear();
@@ -1809,17 +2053,37 @@ bool App::start(HINSTANCE module) {
     send_sound();
     resize(set.x, set.y);
     Str error;
-    if (set.own_list && list.load_m3u(data + L"\\list.m3u8", error)) {
-        list.file = set.list_file;
+    std::vector<Str> queued;  // read first: loading a list of one's own writes the queue file anew, with an empty queue
+    if (Playlist saved; GetFileAttributesW((data + L"\\queue.m3u8").c_str()) != INVALID_FILE_ATTRIBUTES && saved.load_m3u(data + L"\\queue.m3u8", error))
+        for (TrackId one : saved.tracks) queued.push_back(saved.at(one).path);
+    const bool own = set.own_list;
+    const Str list_file = set.list_file, folder = set.folder;
+    bool gone = false;  // what was open last
+    if (own && list.load_m3u(data + L"\\list.m3u8", error)) {
+        list.file = list_file;
+        requeue(queued, set.last_file);  // before after_list, which writes the queue
         after_list();
-    } else if (set.own_list = false; !set.list_file.empty() && list.load_m3u(set.list_file, error)) after_list();
-    else open_folder(!set.folder.empty() && is_folder(set.folder) ? set.folder : out);
-    if (Playlist queued; GetFileAttributesW((data + L"\\queue.m3u8").c_str()) != INVALID_FILE_ATTRIBUTES && queued.load_m3u(data + L"\\queue.m3u8", error))
-        for (TrackId one : queued.tracks)
-            for (TrackId id : list.tracks)
-                if (same(list.at(id).path, queued.at(one).path)) { list.queue.push_back(id); break; }
+    } else if (set.own_list = false; !list_file.empty() && list.load_m3u(list_file, error)) {
+        gone = own;
+        if (!gone) requeue(queued, set.last_file);
+        after_list();
+    } else {
+        const bool here = !folder.empty() && is_folder(folder);
+        gone = own || !list_file.empty() || (!folder.empty() && !here);
+        open_folder(here ? folder : out);
+        if (!gone && requeue(queued, set.last_file)) after_list();
+    }
+    if (gone) {  // show something else, but leave what is saved as it is
+        away = true;
+        set.own_list = own, set.list_file = list_file, set.folder = folder;
+        queue_waiting = queued;
+        say(L"Cannot open what was open last. It is kept");
+    }
     for (TrackId id : list.tracks)
         if (!set.last_file.empty() && same(list.at(id).path, set.last_file)) current = resume = id, resume_at = set.last_at / 1000.0;
+    Str cue;
+    int number;
+    keep_last = resume < 0 && (away || (list.sheets_left && !list.folder.empty() && split_cue_path(set.last_file, cue, number)));
     if (resume >= 0) select(resume);
     if (set.on_top) SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     if (!set_record_hotkey(window, set.hotkey)) say(L"Another program uses " + set.hotkey + L". Right-click to pick other keys");

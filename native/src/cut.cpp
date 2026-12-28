@@ -41,10 +41,31 @@ void App::cut_follow() {
 
 void App::cut_load() {
     cut_unload();
-    if (cut_track >= 0 && set.cut) wave = std::make_unique<Wave>(window, list.at(cut_track).path);
+    cut_file.clear();
+    cut_piece = {};
+    if (cut_track >= 0) {
+        const Track& t = list.at(cut_track);
+        cut_file = t.audio();
+        cut_piece = piece_of(t);
+        if (set.cut && !cut_file.empty()) wave = std::make_unique<Wave>(window, cut_file, cut_piece);  // else the scan calls again
+    }
     if (open(Panel::Cut)) dirty({0, top(Panel::Cut), float(W), skin().cut_height});
 }
 void App::cut_unload() { wave.reset(); }
+// A cue track can get other times, from a changed sheet: marks set on the old sound must not cut the new
+bool App::cut_check() {
+    if (cut_track < 0 || !list.at(cut_track).piece()) return false;
+    const Track& t = list.at(cut_track);
+    Piece now = piece_of(t);
+    if (cut_file == t.audio() && cut_piece.first == now.first && cut_piece.last == now.last) return false;
+    bool was_read = !cut_file.empty();
+    if (was_read) {
+        left = span = focus = cursor = 0;
+        set_marks(NONE, NONE);
+    }
+    cut_load();
+    return was_read;
+}
 
 void App::cut_go(double seconds) {
     cursor = std::clamp(seconds, 0.0, std::max(0.0, total()));

@@ -352,7 +352,7 @@ bool MicLevel::muted() const { return me->muted; }
 // ---- file associations
 
 #define PROG_ID L"Workstation.Wasabi.Audio"
-constexpr const wchar_t* TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff"};
+constexpr const wchar_t* TYPES[] = {L".wav", L".mp3", L".flac", L".ogg", L".m4a", L".aac", L".wma", L".aif", L".aiff", L".opus", L".cue"};
 
 struct Entry {
     Str key;

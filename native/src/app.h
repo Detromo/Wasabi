@@ -20,6 +20,19 @@ inline bool hotkey_may_record(const Str& problem) { return problem.empty(); }
 inline MicTarget watched_mic(const Str& recording_id, const Str& chosen) {
     return recording_id.empty() ? MicTarget{chosen} : MicTarget{recording_id, true};
 }
+// The part of its sound file that a track is, for playing, the waveform and clips. The name is for clips
+inline Piece piece_of(const Track& t) {
+    if (!t.piece()) return {};
+    Str name = t.file.substr(t.file.find_last_of(L'\\') + 1);
+    name = name.substr(0, name.rfind(L'.')) + L" - " + t.path.substr(t.path.find(L'|') + 1);
+    if (!t.tags.title.empty()) name += L" " + t.tags.title;
+    return {t.from * 588LL, t.to < 0 ? -1 : t.to * 588LL, name};  // 1/75 s is 588 frames
+}
+struct Scan {  // shared with the background thread, which may outlive its turn on a drive that is away
+    bool quit = false, lost = false;  // lost: a cue sheet could not be read
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~Scan() { CloseHandle(done); }
+};
 
 struct App {
     HWND window{};
@@ -71,6 +84,10 @@ struct App {
     std::vector<TrackId> view;
     int chosen = -1, top_row = 0;
     std::vector<TrackId> picked;         // several rows; sorted. The chosen row is always one of them
+    std::vector<Str> queue_waiting;      // queued tracks of cue sheets there was no time to read: kept for the next start
+    bool keep_last = false;              // the same for the track to go on with, until something is played
+    bool away = false;                   // what was open last could not be: it stays saved until something else is opened
+    std::vector<TrackId> told_lost;      // the list already reported to have unreadable cue sheets
     int anchor = -1;                     // where a range with Shift starts
     int drop_row = -1;                   // rows are being dragged to before this one
     bool pick_one = false;               // the click was on one of several: pick only it, unless it becomes a drag
@@ -83,6 +100,8 @@ struct App {
     TrackId cut_track = -1;
     std::unique_ptr<Wave> wave;
     double from = NONE, to = NONE, cursor = 0, left = 0, span = 0, focus = 0;
+    Str cut_file;     // what the marks and the waveform were made of: a cue track can change under them
+    Piece cut_piece;
     int wave_grab = 0;  // 1 new, 2 scroll, 3 start bar, 4 end bar
     float wave_origin = 0;
     bool wave_moved = false;
@@ -90,7 +109,7 @@ struct App {
 
     // background work
     std::thread scanner;
-    std::shared_ptr<bool> scan_quit;
+    std::shared_ptr<Scan> scanning;
     std::vector<std::thread> savers;
     std::vector<Str> waiting;  // files from Explorer, collected for a moment
     std::vector<Str> waiting_add;  // the same, only for the list
@@ -166,17 +185,18 @@ struct App {
     void list_menu();
     void sort_list(int how);
     void drop_missing();
-    void add_files(const std::vector<Str>&);
+    void add_files(const std::vector<Str>&, Str* problem = nullptr);  // problem: why a cue sheet gave nothing
     void add_from_explorer(const std::vector<Str>&);
     void edited();      // the list is no longer what a file or folder says
     void keep_lists();  // for the next start
+    bool requeue(const std::vector<Str>& paths, const Str& also);  // true: the list got more rows
     int sort_later = -1;  // sort once more when all titles are known
     void main_menu();
     void row_menu();
     void after_list(TrackId select = -1);
     void refilter(TrackId select = -1);
     void scan();
-    void stop_scan();
+    void stop_scan(DWORD wait);  // how long to wait for it to let go of its file
     void scanned(void*);
     TrackId selected() const { return chosen >= 0 && chosen < int(view.size()) ? view[chosen] : -1; }
     void select(TrackId);
@@ -193,9 +213,13 @@ struct App {
     void scroll(int);
     int row_height();
     int room();
-    struct Released { double at = NONE; bool paused = false; };
+    struct Released { double at = NONE; bool paused = false, cut = false; TrackId track = -1; };  // track: the one that played
     Released release(TrackId);
     bool busy(TrackId);
+    bool refused(const std::vector<TrackId>&);  // a cue track cannot be renamed or deleted: says so
+    std::vector<TrackId> of_sheet(const Str& cue);
+    Str sheet_problem(const std::vector<Str>& paths);  // why a cue sheet among them gave nothing
+    TrackId readable(TrackId);  // passes rows whose sheet is not read, for playback that goes on by itself
     void rename();
     void erase();
     void edit_box(int what, RECT, const Str& text, float size, Face, bool centered);
@@ -213,6 +237,7 @@ struct App {
     void cut_show(TrackId);
     void cut_follow();
     void cut_load();
+    bool cut_check();  // loads anew if the track has other sound now; true: what was shown is void
     void cut_unload();
     void cut_go(double);
     void look(double left, double span);
