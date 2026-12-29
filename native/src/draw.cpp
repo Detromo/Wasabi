@@ -436,6 +436,8 @@ void App::draw_button(HDC dc, ButtonId id) {
 Str App::note_shown() const {
     if (message.empty() && recorder && mic_muted())
         return recorder->paused() ? L"PAUSED. Mic is muted: click MUTE" : L"Microphone is muted: click MUTE";
+    if (message.empty() && !tagging.empty() && !leaving) return L"Saving the song details\u2026";  // until it has ended
+    if (message.empty() && reading && !leaving) return L"Reading the song details\u2026";
     return message.empty() ? notice : message;
 }
 

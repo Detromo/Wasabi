@@ -107,6 +107,11 @@ void App::play(TrackId id, double at, bool paused, bool by_user) {
         list.reshuffle(id);
     }
     list.resolve(id);  // a cue track whose sheet was not read yet
+    if (saving_tags(id)) {  // opening it now would stop the save
+        if (by_user) token++;  // asked for something: a save that ends now does not play the old one again
+        else stop(), after_save = id, after_save_token = token;  // its turn comes when it is saved
+        return say(L"Still saving the song details");
+    }
     current = id;
     keep_last = false;
     cut_show(id);
@@ -127,7 +132,7 @@ void App::play(TrackId id, double at, bool paused, bool by_user) {
 void App::plan_next() {
     next = !playing || stop_after || from >= 0 || to >= 0 ? -1 : list.step(current, 1, true, true);
     // A cue track whose sheet is not read yet waits for the scan: reading it here could hold up the window
-    if (next >= 0 && (list.at(next).seconds == UNREADABLE || list.at(next).audio().empty())) next = -1;
+    if (next >= 0 && (list.at(next).seconds == UNREADABLE || list.at(next).audio().empty() || saving_tags(next))) next = -1;
     if (next < 0) return player->queue_next(nullptr);
     Source s = source(next, next_token = ++token);
     player->queue_next(&s);
@@ -213,12 +218,16 @@ void App::pause() {
         if (player->paused()) stay_awake();
         if (player->paused() && to > 0 && player->seconds() > to - 0.005) seek(std::max(0.0, from));
         player->pause(!player->paused());
-    } else return;
+    } else {
+        token++;  // Pause while a save has let go of the file: it does not play again
+        return;
+    }
     show();
 }
 void App::stop() {
     if (recorder) return stop_recording();
     halt();
+    token++;  // something was asked for: a save of tags that ends now does not play again
     stop_after = false;
     show();
 }
@@ -466,9 +475,7 @@ void App::converted(void* result) {
     std::unique_ptr<Converted> done(static_cast<Converted*>(result));
     auto making = std::find(converting.begin(), converting.end(), done->wav);
     if (making != converting.end()) converting.erase(making);
-    auto ends = [&] {  // the window may be waiting for this one to close
-        if (leaving && !closing && converting.empty()) DestroyWindow(window);
-    };
+    auto ends = [&] { close_if_done(); };  // the window may be waiting for this one to close
     dirty_live();
     if (done->flac.empty()) {  // and no second try
         if (!closing) no_flac(done->error);
@@ -523,14 +530,15 @@ void App::stop_keeping_place() {
 // on answering, so Windows can still say that it shuts down.
 bool App::finish_first() {
     if (leaving) return true;
-    if (recorder && (taping_flac || !converting.empty())) stop_recording();  // the window takes no input while it waits
-    if (converting.empty()) return false;
+    if (recorder && (taping_flac || !converting.empty() || !tagging.empty())) stop_recording();  // the window takes no input while it waits
+    if (converting.empty() && tagging.empty() && !boxes) return false;
     leaving = true;
     stop_keeping_place();
     save_state();
     if (shaded) shaded = false, resize();  // the strip has no room for it
     show_window();
-    keep(L"Finishing the FLAC\u2026", Note::Closing);
+    if (!tagging.empty()) keep(L"Saving the song details\u2026", Note::Closing);
+    else if (!converting.empty()) keep(L"Finishing the FLAC\u2026", Note::Closing);
     EnableWindow(window, FALSE);
     return true;
 }
@@ -547,6 +555,7 @@ void App::set_sleep(int minutes) {
 void App::sleep_tick() {
     ULONGLONG now = GetTickCount64();
     if (sleeper.over(now)) {
+        token++;  // a save of tags that ends now does not play again
         if (recorder) keep(L"Sleep time is up. Recording goes on until you stop it", Note::Recording);  // a recording is never touched
         else if (playing) {
             resume = current, resume_at = player->seconds();  // Play goes on here, also after a restart
@@ -641,7 +650,7 @@ void App::save(bool remove) {
     Piece piece = piece_of(t);
     double start = std::max(0.0, from), finish = to;
     auto times = carry_over(marks->of(path), start, finish, remove);
-    if (converting.empty()) {  // else the window would wait for the FLAC
+    if (converting.empty() && tagging.empty()) {  // else the window would wait for the FLAC, or for tags
         for (auto& t : savers) t.join();
         savers.clear();
     }
@@ -1027,7 +1036,7 @@ void App::scan() {
     std::vector<Todo> todo;
     for (TrackId id : list.tracks) {
         const Track& t = list.at(id);
-        if (!t.scanned || t.audio().empty()) todo.push_back({id, t.path, t.audio(), t.from, t.to});
+        if ((!t.scanned || t.audio().empty()) && !saving_tags(id)) todo.push_back({id, t.path, t.audio(), t.from, t.to});
     }
     if (todo.empty()) return;
     TrackId after = current >= 0 ? list.step(current, 1, true, true) : -1;
@@ -1126,6 +1135,7 @@ void App::scanned(void* result) {
 }
 
 bool App::busy(TrackId id) {
+    if (saving_tags(id)) return say(L"Still saving the song details"), true;
     for (const Str& wav : converting)
         if (same(wav, list.at(id).audio())) return say(L"Still making the FLAC of that file"), true;
     if (!recorder || !same(list.at(id).audio(), recorder->path())) return false;
@@ -1282,10 +1292,10 @@ void App::drop_missing() {
     after_list();
     say(count ? L"Taken off the list: " + std::to_wstring(count) + (count == 1 ? L" missing file" : L" missing files") : L"No files are missing");
 }
-void App::rename() {
-    TrackId id = selected();
+void App::rename(TrackId id) {  // the one the menu was opened on: the selection may have moved on since
     if (id < 0 || !open(Panel::Playlist) || refused({id}) || busy(id)) return;
-    choose(chosen);
+    select(id);
+    if (selected() != id) return;
     Box area = rows_area();
     int left = u(area.x + skin().rows.pad) + art.measure(L"000. ", skin().row_size, Face::Row);
     int y = u(area.y + skin().rows.pad) + (chosen - top_row) * row_height();
@@ -1353,6 +1363,7 @@ void App::erase() {
         : L"Move these " + std::to_wstring(ids.size()) + L" files to the Recycle Bin?\n\n" + file_name(list.at(ids[0]).path) + L"\n" + file_name(list.at(ids[1]).path)
           + (ids.size() > 2 ? L"\n…" : L"");
     if (MessageBoxW(window, what.c_str(), L"Wasabi", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    for (TrackId id : ids) if (busy(id)) return;  // it may have become so while the question was up
     TrackId after = -1;
     for (int i = chosen; i < int(view.size()) && after < 0; i++) if (!is_picked(view[i])) after = view[i];
     for (int i = chosen; i >= 0 && after < 0; i--) if (!is_picked(view[i])) after = view[i];
@@ -1552,6 +1563,8 @@ void App::row_menu(bool keyboard) {
     add(menu, 9, L"Select all\tCtrl+A");
     add(menu, 10, L"Undo the last change to the list\tCtrl+Z", false, undone.there);
     add_line(menu);
+    const Str no = one ? no_tags(id) : Str(L" (one file at a time)");
+    add(menu, 12, L"Edit title, artist, album\u2026" + no, false, no.empty());
     if (one) add(menu, 3, L"Rename the file\tF2");
     add(menu, 4, one ? L"Delete the file\tDel" : L"Delete these files\tDel");
     if (one) add(menu, 8, L"Show in Explorer");
@@ -1560,7 +1573,7 @@ void App::row_menu(bool keyboard) {
     int choice = popup(window, menu, p.x, p.y);
     if (choice == 1) play(id);
     else if (choice == 2) toggle_queue(ids);
-    else if (choice == 3) rename();
+    else if (choice == 3) rename(id);
     else if (choice == 4) erase();
     else if (choice == 5) take_off();
     else if (choice == 6 || choice == 7) {
@@ -1574,6 +1587,7 @@ void App::row_menu(bool keyboard) {
     } else if (choice == 9) choose_all();
     else if (choice == 10) undo();
     else if (choice == 11) main_menu(true);
+    else if (choice == 12) edit_tags(id);
 }
 void App::main_menu(bool keyboard) {
     auto mics = microphones(), outs = speakers();
@@ -1950,7 +1964,7 @@ void App::key(WPARAM code, bool repeated) {
         case VK_HOME: return cut_go(set.cut ? std::max(0.0, from) : 0);
         case VK_ESCAPE: return set_marks(NONE, NONE);
         case VK_RETURN: return play(selected());
-        case VK_F2: return rename();
+        case VK_F2: return rename(selected());
         case VK_DELETE: return erase();
         case 'Q': return toggle_queue(picks());
     }
@@ -2104,6 +2118,7 @@ void App::remote(UINT m, WPARAM w, LPARAM l) {
     int number = int(w) + (m == WM_MEDIA ? 100 : 0);
     bool twice = w != HOTKEY_RECORD && media_key && std::abs(media_key - number) == 100 && GetTickCount64() - media_time < 300;
     media_key = twice ? 0 : number, media_time = GetTickCount64();
+    if (m == WM_MEDIA && l == 2 && !live()) token++;  // Pause while a save has let go of the file: it does not play again
     if (twice || (m == WM_MEDIA && ((l == 1 && live()) || (l == 2 && !live())))) return;
     if (w == HOTKEY_RECORD) {
         show_window();
@@ -2246,6 +2261,8 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             break;
         case WM_PRESS: pressed_by_reader(int(w), int(l)); return 0;
         case WM_CONVERTED: converted(reinterpret_cast<void*>(l)); return 0;
+        case WM_TAGGED: tags_saved(reinterpret_cast<void*>(l)); return 0;
+        case WM_TAGS_READ: tags_read(reinterpret_cast<void*>(l)); return 0;
         case WM_SIZE:
             if (w == SIZE_MINIMIZED) KillTimer(window, T_TICK);
             else if (w == SIZE_RESTORED && player) show();
@@ -2468,6 +2485,8 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_MINUTE_MS", short_minute, 8) - 1 < 6) it.minute_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SPARE_MB", short_minute, 8) - 1 < 7) it.spare = ULONGLONG(wcstoul(short_minute, nullptr, 10)) << 20;  // a full disk
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SCAN_MS", short_minute, 8) - 1 < 6) it.scan_ms = unsigned(wcstoul(short_minute, nullptr, 10));
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SAVE_MS", short_minute, 8) - 1 < 6) it.tag_ms = unsigned(wcstoul(short_minute, nullptr, 10));
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_ASK_MS", short_minute, 8) - 1 < 6) it.ask_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     CreateDirectoryW(it.data.c_str(), nullptr);
     auto files = command_line_files();
     bool only_add = wcsstr(line, L"--add ") == line;

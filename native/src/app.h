@@ -13,6 +13,8 @@ constexpr Color GREEN = RGB(0x35, 0xe8, 0x67), RED = RGB(0xff, 0x3b, 0x3b), BLUE
 constexpr double NONE = -1;  // an unmarked side of the clip
 // Posted to the window: a screen reader's press, and a FLAC that is done (WM_APP + 8 is the stations')
 constexpr UINT WM_PRESS = WM_APP + 9, WM_CONVERTED = WM_APP + 10;
+constexpr UINT WM_TAGGED = WM_APP + 12;  // tags were saved, or could not be
+constexpr UINT WM_TAGS_READ = WM_APP + 13;
 
 enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Clip, Mute, Gain, Volume, Seek, Fader, Level, Rows, Wave, Text };  // Text: title and messages
 struct Spotted { On on = On::Nothing; int i = 0; };
@@ -201,6 +203,23 @@ struct App {
     void save_state();                // the lists and settings, as at closing
     void stop_keeping_place();        // Play goes on there, also after a restart
 
+    // tag_box.cpp: "Edit title, artist, album\u2026". Tags are read on a thread of their own, saves run in savers
+    std::vector<Str> tagging;          // files being saved
+    bool reading = false;              // the tags of the song asked for are being read
+    unsigned tag_ms = 0, ask_ms = 0;   // longer only for tests: saving and reading start this late
+    int asked = 0;                     // the last request to read tags; an earlier one is dropped
+    bool asking = false;               // the editor is open
+    int boxes = 0;                     // boxes with a result, open
+    TrackId after_save = -1;           // its turn came while it was being saved
+    int after_save_token = 0;
+    Str no_tags(TrackId);              // why its details cannot be edited now, for the menu; empty: they can
+    void edit_tags(TrackId);
+    void tags_read(void*);
+    void tags_saved(void*);
+    bool saving_tags(TrackId);
+    void tell_box(const Str&);
+    void close_if_done();              // the window was asked to close and waited
+
     // sleep timer: fades through sound() and never changes set.volume
     SleepTimer sleeper;
     int sleep_minutes = 0;
@@ -282,7 +301,7 @@ struct App {
     std::vector<TrackId> of_sheet(const Str& cue);
     Str sheet_problem(const std::vector<Str>& paths);  // why a cue sheet among them gave nothing
     TrackId readable(TrackId);  // passes rows whose sheet is not read, for playback that goes on by itself
-    void rename();
+    void rename(TrackId);
     void erase();
     void edit_box(int what, RECT, const Str& text, float size, Face, bool centered);
     void finish_edit();
