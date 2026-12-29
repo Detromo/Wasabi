@@ -1085,6 +1085,8 @@ struct Listener final : IMMNotificationClient {  // tells when a device comes, g
     HRESULT __stdcall OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 };
 
+ULONGLONG (*player_ms)() = [] { return ULONGLONG(GetTickCount64()); };  // the playback thread's clock; tests replace it
+
 // The output device. Opening or closing one can hang for many seconds inside Windows, so a thread of its own does only
 // that and sleeps in between; the playback thread makes the quick calls.
 struct Speaker final : Shared {
@@ -1100,8 +1102,21 @@ struct Speaker final : Shared {
     int room = 0;            // frames of its buffer that we use
     double frequency = 1;
     long long written = 0, lag = 0;
-    bool running = false;
+    long long base = 0;           // where in the stream the engine's output frame 0 is
+    long long cold = LEAD_IN;     // frames the stream has to run before the speaker is surely awake
+    long long awake = 0;          // frames of silence still to send to keep it awake
+    int lead = 0;                 // frames of silence still to send before the sound
+    // player_ms() when the stream was halted (0: never), last given silence, and when it must be halted again
+    ULONGLONG halted = 0, dozed = 0, doze_end = 0;
+    bool running = false, sounding = false;  // sounding: the engine's sound is in the stream, else at most silence
     static constexpr int BUFFER = 150, SPARE = 55;  // ms: kept full to; woken when this much is left
+    // A speaker that no stream uses goes to sleep, and loses the start of the next sound while it wakes
+    static constexpr int LEAD_IN = RATE * 600 / 1000;  // frames of silence before sound, if it may be asleep
+    static constexpr int KEEP_AWAKE = RATE * 30;       // frames of silence after sound, before the stream stops
+    static constexpr int IDLE = RATE * 100 / 1000;     // of that silence, what is queued; a new sound waits for it
+    // ms: a stream halted longer than STOOD, or kept awake but not fed for longer than SLEPT (the PC slept), says
+    // nothing about the speaker any more
+    static constexpr ULONGLONG STOOD = 500, SLEPT = 3000;
 
     ~Speaker() override { CloseHandle(done); }
     void run() override {
@@ -1151,9 +1166,52 @@ struct Speaker final : Shared {
         if (!client || !running) return;
         loud(0);
         Sleep(15);
+        UINT64 place = 0;
+        if (SUCCEEDED(clock->GetPosition(&place, nullptr))) cold = std::max(0ll, cold - static_cast<long long>(double(place) / frequency * RATE));
+        halt();
+        awake = KEEP_AWAKE;
+        doze_end = halted + KEEP_AWAKE * 1000ull / RATE + 2000;
+    }
+    void halt() {
         client->Stop();
         client->Reset();
-        running = false, written = lag = 0;
+        running = sounding = false, written = lag = base = lead = 0;
+        halted = player_ms();
+    }
+    void chill() {  // before silence or sound: may the speaker have gone to sleep meanwhile?
+        const ULONGLONG now = player_ms();
+        if (running ? now - dozed <= SLEPT : !halted || now - halted <= STOOD) return;
+        if (running) halt();
+        cold = LEAD_IN;
+    }
+    void begin() {  // what is written next is the engine's frame 0, after silence while the speaker may be asleep
+        if (sounding) return;
+        chill();
+        double at;
+        long long when;
+        heard(at, when);  // notes it if the silence ran dry
+        lead = int(std::max(0ll, cold - written));
+        base = written + lead, sounding = true;
+    }
+    // Nothing to play: silence keeps the speaker awake for a while, then the stream stops. ms: how long to sleep.
+    bool doze(DWORD& ms) {
+        UINT32 queued = 0;
+        BYTE* to;
+        if (awake || running) chill();
+        if (FAILED(client->GetCurrentPadding(&queued))) return false;
+        if (int n = int(std::min<long long>(IDLE - int(queued), awake)); n > 0) {
+            if (FAILED(render->GetBuffer(UINT32(n), &to))) return false;
+            memset(to, 0, size_t(n) * 8);
+            if (FAILED(render->ReleaseBuffer(UINT32(n), 0))) return false;
+            written += n, awake -= n, queued += UINT32(n);
+            if (!running && !start()) return false;
+        }
+        if (!running) return true;
+        dozed = player_ms();
+        // Kept long enough. A device that stops taking sound never gets there, so there is a last moment too
+        if ((!awake && !queued) || dozed > doze_end) return halt(), awake = 0, cold = LEAD_IN, true;
+        ms = DWORD(std::max(10., double(queued) * 1000 / RATE - SPARE));
+        return true;
     }
     bool start() {
         loud(1);
@@ -1168,7 +1226,7 @@ struct Speaker final : Shared {
         TRACE("clock %.0f lag %lld written %lld age %lld\n", frame, lag, written, when - static_cast<long long>(time));
         if (time) when = static_cast<long long>(time);
         if (frame - double(lag) > double(written)) lag = static_cast<long long>(frame) - written;  // it ran dry for a moment
-        at = std::max(0., frame - double(lag));
+        at = std::max(0., frame - double(lag)) - double(base);  // below 0: the sound has not begun
         return true;
     }
 };
@@ -1196,7 +1254,8 @@ struct Wish {  // what the window wants; the thread takes a copy
     Str output;
 };
 
-struct Worker final : Shared {
+struct Worker : Shared {  // the tests replace the device
+    static constexpr int TRIES = 3;
     HWND window;
     HANDLE closed = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     // under the lock
@@ -1215,6 +1274,8 @@ struct Worker final : Shared {
     unsigned round = 0, seeks = 0, nexts = 0;
     bool dropped = false;                        // reopening after a dropout, not opening for the first time
     ULONGLONG try_until = 0, try_at = 0, end_by = 0;
+    ULONGLONG idle_at = 0;                       // no device is opened ahead of time before this
+    int tries = 0;                               // to do that, after one that was held has gone
     bool softly = false;                          // the next pause was faded
     bool ready = true, told = false;             // open a device ahead of time; the window said which
 
@@ -1236,7 +1297,7 @@ struct Worker final : Shared {
     }
     void hush(bool close) {  // stop the sound
         if (!speaker) return;
-        if (open) speaker->silence();
+        if (open && speaker->sounding) speaker->silence();
         if (!close) return;
         speaker->leave();
         speaker = nullptr, open = false;
@@ -1245,8 +1306,8 @@ struct Worker final : Shared {
     double audible() {
         double at;
         long long t;
-        if (!speaker->heard(at, t)) at = -1;
-        return at;
+        if (!speaker->heard(at, t)) return -1;
+        return std::max(0., at);
     }
     void rest() {  // take back what was not heard yet; the device can then stop
         double at;
@@ -1254,12 +1315,32 @@ struct Worker final : Shared {
             Guard g(lock);
             at = running ? guess() : 0;
         }
-        if (open && speaker->running) if (double exact = audible(); exact >= 0) at = std::min(exact, double(engine.made));
+        if (open && speaker->sounding) if (double exact = audible(); exact >= 0) at = std::min(exact, double(engine.made));
         engine.rewind(at);
         Guard g(lock);
         running = false, limit = -1, still = double(engine.frame) / RATE;
     }
-    double guess() const {  // output frame heard now; needs the lock
+    virtual bool summon() {  // a speaker, opened on its own thread
+        speaker = new Speaker;
+        speaker->name = now.output;
+        speaker->launch();
+        return speaker->thread;
+    }
+    virtual DWORD wait(DWORD count, const HANDLE* all, DWORD ms) { return WaitForMultipleObjects(count, all, FALSE, ms); }
+    double position() {  // seconds in the file, of what is audible now
+        Guard g(lock);
+        if (wish.target >= 0) return wish.target;
+        if (!running) return still;
+        Guard e(engine.lock);
+        return engine.place(guess()) / RATE;
+    }
+    int shown(float* mono, int count) {
+        Guard g(lock);
+        if (!running) return 0;
+        Guard e(engine.lock);
+        return engine.display(static_cast<long long>(guess()), mono, std::min(count, 2048));
+    }
+    double guess() const {  // output frame heard now, below 0 before the sound begins; needs the lock
         double at = std::max(heard, heard + double(ticks() - when) * RATE / 1e7);
         at = std::min(at, double(engine.made));
         return limit >= 0 ? std::min(at, double(limit) - 1) : at;
@@ -1322,7 +1403,7 @@ struct Worker final : Shared {
         }
         engine.first = now.first, engine.last = now.last, engine.chain.target = now.sound;
     }
-    void jumped(double seconds) {
+    virtual void jumped(double seconds) {
         engine.jump(std::max(0., seconds) * RATE);
         Guard g(lock);
         running = false, limit = -1, still = double(engine.frame) / RATE;
@@ -1366,10 +1447,7 @@ struct Worker final : Shared {
             waiting(true);
             if (!speaker) {
                 if (time < try_at) return DWORD(try_at - time);
-                speaker = new Speaker;
-                speaker->name = now.output;
-                speaker->launch();
-                if (!speaker->thread) return hush(true), report(AUDIO_NO_DEVICE), INFINITE;
+                if (!summon()) return hush(true), report(AUDIO_NO_DEVICE), INFINITE;
             }
             if (WaitForSingleObject(speaker->done, 0) != WAIT_OBJECT_0) return INFINITE;
             if (!speaker->ok) {
@@ -1378,25 +1456,29 @@ struct Worker final : Shared {
                 if (give_up(try_until)) return report(AUDIO_NO_DEVICE), INFINITE;
                 return 300;
             }
-            open = ready = true, try_until = 0;
+            open = ready = true, try_until = 0, tries = TRIES;
             waiting(false);
             if (speaker->elsewhere(now.output)) return lost(8), 0;  // changed while it was opening
         }
         UINT32 queued = 0;
         BYTE* to;
+        speaker->begin();
         if (FAILED(speaker->client->GetCurrentPadding(&queued))) return lost(1), 0;
         int space = speaker->room - int(queued), got = 0;
         if (space > 0) {
             if (FAILED(speaker->render->GetBuffer(UINT32(space), &to))) return lost(2), 0;
-            got = engine.render(reinterpret_cast<float*>(to), space);
+            int quiet = std::min(space, speaker->lead);
+            memset(to, 0, size_t(quiet) * 8);
+            got = quiet + engine.render(reinterpret_cast<float*>(to) + quiet * 2, space - quiet);
             if (FAILED(speaker->render->ReleaseBuffer(UINT32(got), 0))) return lost(3), 0;
-            speaker->written += got, queued += UINT32(got);
+            speaker->written += got, speaker->lead -= quiet, queued += UINT32(got);
         }
         if (!speaker->running && !speaker->start()) return lost(4), 0;
         double at;
         long long time;
         if (!speaker->heard(at, time)) return lost(5), 0;
-        double here = std::min(at + double(ticks() - time) * RATE / 1e7, double(speaker->written));
+        const double sent = double(speaker->written - speaker->base);  // of the engine's frames
+        double here = std::min(at + double(ticks() - time) * RATE / 1e7, sent);
         if (engine.join_at >= 0 && here >= double(engine.join_at)) {
             engine.heard_join();
             nexts = now.nexts;
@@ -1409,7 +1491,7 @@ struct Worker final : Shared {
         double sleep = double(queued) * 1000 / RATE - Speaker::SPARE;
         if (engine.join_at >= 0) sleep = std::min(sleep, (double(engine.join_at) - here) * 1000 / RATE);
         if (got < space && !opening) {  // the end of the last file
-            double left = (double(speaker->written) - here) * 1000 / RATE;
+            double left = (sent - here) * 1000 / RATE;
             if (!end_by) end_by = GetTickCount64() + ULONGLONG(left) + 1000;
             if (left <= 0 || GetTickCount64() > end_by) {
                 bool bad = (engine.empty && !now.target) || (engine.now.file && engine.now.file->broken());
@@ -1436,7 +1518,8 @@ struct Worker final : Shared {
             }
             if (changed) {
                 bool pauses = now.on && now.paused && now.round == round && now.seeks == seeks;
-                if (sounding && now.sound.fade && !now.quick && (pauses || !now.on) && open && speaker->running) fade_out(), softly = pauses;
+                if (sounding && now.sound.fade && !now.quick && (pauses || !now.on) && open && speaker->sounding && audible() > 0)
+                    fade_out(), softly = pauses;
                 change();
                 if (output != now.output) {
                     output = now.output, ready = true;
@@ -1452,32 +1535,34 @@ struct Worker final : Shared {
                 ms = play();
             }
             if (!now.on || now.paused) {
-                if (open && speaker->running) {
+                if (open && speaker->sounding) {
                     rest(), hush(false);
                     if (softly && now.on) engine.soften();
                 }
                 softly = false;
                 waiting(false);
                 try_until = 0;
-                // The device is opened ahead of time and kept, stopped: some drivers take 8 s or more to open or close it.
+                // The device is opened ahead of time and kept: some drivers take 8 s or more to open or close it. It is
+                // stopped, except for a while after sound, so that the next sound finds the speaker awake.
+                // After one has gone, as when Windows audio restarts, a few more tries a while apart
                 if (!speaker && ready && told) {
-                    speaker = new Speaker;
-                    speaker->name = now.output;
-                    speaker->launch();
-                    if (!speaker->thread) hush(true), ready = false;
+                    if (const ULONGLONG time = player_ms(); time < idle_at) ms = DWORD(idle_at - time);
+                    else if (!summon()) hush(true), ready = false;
                 }
                 if (speaker && !open && WaitForSingleObject(speaker->done, 0) == WAIT_OBJECT_0) {
-                    if (speaker->ok) open = true;
-                    else hush(true), ready = false;  // there is none: look again when something is played
+                    if (speaker->ok) open = true, tries = TRIES;
+                    else if (hush(true), tries > 0) {
+                        tries--, idle_at = player_ms() + 3000;
+                        ms = 3000;
+                    } else ready = false;  // there is none: look again when something is played
                     if (open && speaker->elsewhere(output)) {  // changed while it was opening
                         hush(true);
                         continue;
                     }
                 }
                 if (open) {  // Windows audio may restart (here it does after recording): have a new one ready before it is needed
-                    UINT32 queued;
                     ms = 3000;
-                    if (FAILED(speaker->client->GetCurrentPadding(&queued))) {
+                    if (!speaker->doze(ms)) {
                         TRACE("lost while idle\n");
                         hush(true);
                         continue;
@@ -1488,7 +1573,7 @@ struct Worker final : Shared {
             int count = 1;
             if (speaker) all[count++] = open ? speaker->listener.changed : speaker->done;
             if (opening) all[count++] = opening->done;
-            DWORD what = WaitForMultipleObjects(DWORD(count), all, FALSE, ms);
+            DWORD what = wait(DWORD(count), all, ms);
             if (what == WAIT_OBJECT_0 + 1 && open && speaker->elsewhere(output)) now.on && !now.paused ? lost(7) : hush(true);
         }
         hush(true);
@@ -1641,22 +1726,8 @@ bool Player::stuck() const {
     return me->w->since && GetTickCount64() - me->w->since > 8000;
 }
 
-double Player::seconds() const {
-    Worker& w = *me->w;
-    Guard g(w.lock);
-    if (w.wish.target >= 0) return w.wish.target;
-    if (!w.running) return w.still;
-    Guard e(w.engine.lock);
-    return w.engine.place(w.guess()) / RATE;
-}
-
-int Player::samples(float* mono, int count) const {
-    Worker& w = *me->w;
-    Guard g(w.lock);
-    if (!w.running) return 0;
-    Guard e(w.engine.lock);
-    return w.engine.display(static_cast<long long>(w.guess()), mono, std::min(count, 2048));
-}
+double Player::seconds() const { return me->w->position(); }
+int Player::samples(float* mono, int count) const { return me->w->shown(mono, count); }
 
 // ---------------------------------------------------------------- Recorder
 

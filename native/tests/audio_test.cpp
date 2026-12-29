@@ -1,7 +1,7 @@
 // run.ps1: fast links aac miniaudio opus
 // Saving recordings, clips and decoding. Usage: audio_test.exe <temp folder> <samples folder>
-// It includes audio.cpp to reach the recorder's file writing without a microphone. No Player, Recorder or MicLevel is
-// made, so no sound device is opened.
+// It includes audio.cpp to reach the recorder's file writing without a microphone, and the playback thread without a
+// speaker. No Player, Recorder or MicLevel is made, and a stand-in is the only output, so no sound device is opened.
 #include "../src/audio.cpp"
 #include <string>
 #include <vector>
@@ -597,6 +597,447 @@ static void read_errors() {
     }
 }
 
+// ---------------------------------------------------------------- a speaker that goes to sleep
+// The playback thread as it is, with a stand-in for the output device. No time passes for the device but what the test
+// lets pass, in frames: between two turns of the thread it plays as long as the thread asked to sleep.
+
+struct FakeDevice : IAudioClient, IAudioRenderClient, IAudioClock, IAudioStreamVolume {
+    static constexpr int SIZE = 6616;
+    std::vector<float> queue, out, buffer = std::vector<float>(SIZE * 2);  // queue, out: the left channel
+    long long played = 0;   // of the stream since its last reset
+    float volume = 1;
+    bool running = false, gone = false;
+    int stuck = -1;         // frames of the buffer that are never played; -1: all are
+
+    void pass(int frames) {  // what comes out of the speaker; nothing while the stream is stopped
+        if (!running) return;
+        const int n = std::clamp(int(queue.size()) - std::max(stuck, 0), 0, frames);
+        for (int i = 0; i < n; i++) out.push_back(queue[i] * volume);
+        queue.erase(queue.begin(), queue.begin() + n);
+        played += n;
+        out.insert(out.end(), size_t(frames - n), 0.f);
+    }
+    ULONG __stdcall AddRef() override { return 1; }
+    ULONG __stdcall Release() override { return 1; }
+    HRESULT __stdcall QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    // the client
+    HRESULT __stdcall Initialize(AUDCLNT_SHAREMODE, DWORD, REFERENCE_TIME, REFERENCE_TIME, const WAVEFORMATEX*, LPCGUID) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetBufferSize(UINT32* n) override { return *n = SIZE, S_OK; }
+    HRESULT __stdcall GetStreamLatency(REFERENCE_TIME*) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetCurrentPadding(UINT32* n) override { return *n = UINT32(queue.size()), gone ? E_FAIL : S_OK; }
+    HRESULT __stdcall IsFormatSupported(AUDCLNT_SHAREMODE, const WAVEFORMATEX*, WAVEFORMATEX**) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetMixFormat(WAVEFORMATEX**) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetDevicePeriod(REFERENCE_TIME*, REFERENCE_TIME*) override { return E_NOTIMPL; }
+    HRESULT __stdcall Start() override { return running = true, gone ? E_FAIL : S_OK; }
+    HRESULT __stdcall Stop() override { return running = false, S_OK; }
+    HRESULT __stdcall Reset() override { return queue.clear(), played = 0, S_OK; }
+    HRESULT __stdcall SetEventHandle(HANDLE) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetService(REFIID, void**) override { return E_NOTIMPL; }
+    // the render client
+    HRESULT __stdcall GetBuffer(UINT32 n, BYTE** to) override {
+        if (queue.size() + n > SIZE) return E_FAIL;
+        std::fill(buffer.begin(), buffer.end(), 0.5f);  // whatever is not written over is heard
+        return *to = reinterpret_cast<BYTE*>(buffer.data()), S_OK;
+    }
+    HRESULT __stdcall ReleaseBuffer(UINT32 n, DWORD flags) override {
+        for (UINT32 i = 0; i < n; i++) queue.push_back(flags & AUDCLNT_BUFFERFLAGS_SILENT ? 0.f : buffer[i * 2]);
+        return S_OK;
+    }
+    // the clock
+    HRESULT __stdcall GetFrequency(UINT64* f) override { return *f = RATE, S_OK; }
+    HRESULT __stdcall GetPosition(UINT64* at, UINT64* time) override { return *at = UINT64(played), time ? *time = 0 : 0, S_OK; }
+    HRESULT __stdcall GetCharacteristics(DWORD*) override { return E_NOTIMPL; }
+    // the volume
+    HRESULT __stdcall GetChannelCount(UINT32* n) override { return *n = 2, S_OK; }
+    HRESULT __stdcall SetChannelVolume(UINT32, float) override { return E_NOTIMPL; }
+    HRESULT __stdcall GetChannelVolume(UINT32, float*) override { return E_NOTIMPL; }
+    HRESULT __stdcall SetAllVolumes(UINT32, const float* v) override { return volume = v[0], S_OK; }
+    HRESULT __stdcall GetAllVolumes(UINT32, float*) override { return E_NOTIMPL; }
+};
+
+constexpr int LEAD = Speaker::LEAD_IN, AWAKE = Speaker::KEEP_AWAKE, SOON = RATE * 160 / 1000;  // SOON: at once
+
+static unsigned long long passed, slept;  // the thread's clock: frames played, and ms that went by besides
+static ULONGLONG bench_ms() { return 1000000 + passed * 1000 / RATE + slept; }
+
+// The sound of the tracks below: every sample tells its place, and none is silence.
+static short track_sample(int i) { return short(1000 + i % 20000); }
+static float track_at(int i) { return track_sample(i) / 32768.f; }
+
+struct Bench : Worker {
+    FakeDevice device;  // the newest one; an old one is let go of before the next is opened
+    int devices = 0, failures = 0, slow = 0;  // opens that are still to fail; ms that the next jump takes
+    HANDLE go = CreateEventW(nullptr, FALSE, FALSE, nullptr), asleep = CreateEventW(nullptr, FALSE, FALSE, nullptr), turns;
+    DWORD asked = 0;
+
+    Bench() {
+        player_ms = bench_ms;
+        window = nullptr;
+        turns = CreateThread(nullptr, 0, [](void* me) -> DWORD { return static_cast<Bench*>(me)->run(), 0; }, this, 0, nullptr);
+        sleeping();
+        ask([](Wish& w) { w.sound.volume = 100; });
+    }
+    ~Bench() override {
+        quit = true;
+        SetEvent(go);
+        WaitForSingleObject(turns, 20000);
+        CloseHandle(turns), CloseHandle(go), CloseHandle(asleep);
+    }
+    bool summon() override {
+        device.running = device.gone = false, device.queue.clear(), device.played = 0, devices++;
+        speaker = new Speaker;
+        speaker->client.p = &device, speaker->render.p = &device, speaker->clock.p = &device, speaker->volume.p = &device;
+        speaker->ok = failures-- <= 0, speaker->room = RATE * Speaker::BUFFER / 1000, speaker->frequency = RATE;
+        SetEvent(speaker->done);
+        return true;
+    }
+    void jumped(double to) override {  // where a slow disk holds the thread up, the stream halted
+        slept += unsigned(std::exchange(slow, 0));
+        Worker::jumped(to);
+    }
+    DWORD wait(DWORD, const HANDLE*, DWORD ms) override {
+        asked = ms;
+        if (opening) WaitForSingleObject(opening->done, 10000);
+        SetEvent(asleep);
+        WaitForSingleObject(go, INFINITE);
+        return WAIT_TIMEOUT;
+    }
+    void sleeping() {
+        if (WaitForSingleObject(asleep, 20000) != WAIT_OBJECT_0) {
+            printf("FAIL the playback thread hung\n");
+            fflush(stdout);
+            ExitProcess(1);
+        }
+    }
+    void turn() { SetEvent(go), sleeping(); }
+    void pass(int frames) {
+        while (frames > 0) {
+            int n = asked == INFINITE ? frames : std::min(frames, std::max(1, int(asked) * RATE / 1000));
+            device.pass(n);
+            passed += unsigned(n);
+            frames -= n;
+            turn();
+        }
+    }
+    template <class F> void ask(F&& change) {  // as Player does, then the thread has its turn
+        change(wish);
+        news = true;
+        turn();
+    }
+    void play(const Str& path, double start = 0, bool paused = false) {
+        ask([&](Wish& w) {
+            w.round++, w.seeks++, w.nexts++;
+            w.on = true, w.quick = false, w.paused = paused, w.has_next = false;
+            w.source.path = path, w.source.token++, w.target = start;
+        });
+    }
+    void stop(bool quickly = false) { ask([&](Wish& w) { w.quick = quickly, w.round++, w.nexts++, w.on = w.paused = false, w.target = -1; }); }
+    void pause(bool on) { ask([&](Wish& w) { w.paused = on; }); }
+    void seek(double to) { ask([&](Wish& w) { w.seeks++, w.target = to; }); }
+    size_t mark() const { return device.out.size(); }
+    int silence_from(size_t at) const {  // frames of silence that come out before the next sound; -1: there is none
+        for (size_t i = at; i < device.out.size(); i++)
+            if (device.out[i]) return int(i - at);
+        return -1;
+    }
+    // The sound that starts in the middle of a track, after `quiet` frames: its first one is faded to nothing
+    bool resumes(size_t at, int quiet, int frame) const { return quiet >= 1 && sounds(at + size_t(quiet) - 1 + 300, frame + 300, 1000); }
+    // Sound from frame `frame` of the track, `count` frames of it, begins at `at`
+    bool sounds(size_t at, int frame, int count) const {
+        if (at + size_t(count) > device.out.size()) return false;
+        for (int i = 0; i < count; i++)
+            if (device.out[at + i] != track_at(frame + i)) return false;
+        return true;
+    }
+};
+
+static Str track(const wchar_t* name, int frames) {
+    std::vector<short> samples(size_t(frames) * 2);
+    for (int i = 0; i < frames; i++) samples[i * 2] = samples[i * 2 + 1] = track_sample(i);
+    Str path = dir + L"\\" + name;
+    put(path, wav(1, 2, RATE, 16, bytes(samples)));
+    return path;
+}
+
+static void lead_in(const Str& path) {
+    Watch watch("the lead-in");
+    Bench b;
+    CHECK(!b.device.running && b.devices == 1, "a device opened ahead of time to be left stopped");
+    b.play(path);
+    b.pass(RATE / 2);
+    float shown[64];
+    CHECK(b.position() == 0 && b.shown(shown, 64) == 0, "during the lead-in the clock to stay at the start and nothing to be shown");
+    b.pass(RATE * 6 / 10);
+    CHECK(b.silence_from(0) == LEAD, "a speaker that may be asleep to get silence first");
+    CHECK(b.sounds(LEAD, 0, RATE / 2), "then the track from its first sample");
+    CHECK(b.position() > 0.45 && b.position() < 0.6, "the clock to count the sound that was heard, not the lead-in");
+
+    Bench late;
+    late.play(path, 2);
+    late.pass(RATE / 2);
+    CHECK(late.position() == 2, "the clock to stay where the track starts");
+    late.pass(RATE);
+    CHECK(late.silence_from(0) >= LEAD && late.silence_from(0) < LEAD + 8 && late.sounds(LEAD + 300, 2 * RATE + 300, 1000),
+          "a start in the middle to lead in the same way");
+}
+
+static void stays_awake(const Str& path, const Str& other) {
+    Watch watch("keeping awake");
+    Bench b;
+    b.play(path);
+    b.pass(RATE * 2);
+
+    b.pause(true);
+    size_t at = b.mark();
+    const double paused = b.position();  // where it stopped: exact once it has
+    b.pass(RATE * 5);
+    CHECK(b.device.running && b.silence_from(at) == -1, "a paused stream to go on with silence");
+    at = b.mark();
+    b.pause(false);
+    b.pass(RATE);
+    int quiet = b.silence_from(at);
+    CHECK(quiet >= 0 && quiet < SOON, "after a pause the sound to come at once");
+    CHECK(b.resumes(at, quiet, int(llround(paused * RATE))), "and to go on where it was paused");
+
+    at = b.mark();
+    b.seek(1);
+    b.pass(RATE);
+    quiet = b.silence_from(at);
+    CHECK(quiet < SOON && b.resumes(at, quiet, RATE), "a jump to be heard at once");
+
+    b.stop();
+    at = b.mark();
+    b.pass(AWAKE - RATE);
+    CHECK(b.device.running && b.silence_from(at) == -1, "after a stop the stream to be kept running with silence");
+    at = b.mark();
+    b.play(other);
+    b.pass(RATE);
+    quiet = b.silence_from(at);
+    CHECK(quiet >= 0 && quiet < SOON && b.sounds(at + quiet, 0, 1000), "another track then to start at once, from its first sample");
+
+    b.stop();
+    b.pass(AWAKE + RATE);
+    CHECK(!b.device.running && b.asked >= 3000, "after that long the stream to stop and the thread to sleep again");
+    b.play(path);
+    at = b.mark();
+    b.pass(RATE);
+    CHECK(b.silence_from(at) == LEAD && b.sounds(at + LEAD, 0, 1000), "the next start then to lead in again");
+    CHECK(b.devices == 1, "all on one device");
+}
+
+static void interrupted_lead_in(const Str& path, bool fade) {
+    Watch watch("interrupting the lead-in");
+    Bench b;
+    b.wish.sound.fade = fade;
+    b.play(path);
+    b.pass(RATE * 3 / 10);
+    b.pause(true);
+    CHECK(b.position() == 0, "a pause in the lead-in to stay at the start");
+    b.pass(RATE);
+    size_t at = b.mark();
+    CHECK(b.silence_from(0) == -1, "nothing of the track to be heard by then");
+    b.pause(false);
+    b.pass(RATE);
+    int quiet = b.silence_from(at);
+    CHECK(quiet >= 0 && quiet < SOON && b.sounds(at + quiet, 0, 1000), "and to go on from the first sample");
+
+    // Fading pauses: nothing was heard, so nothing is to fade, neither out nor back in
+    Bench d;
+    d.wish.sound.fade = fade;
+    d.play(path, 1);
+    d.pass(RATE * 3 / 10);
+    d.pause(true);
+    d.pass(RATE);
+    at = d.mark();
+    d.pause(false);
+    d.pass(RATE);
+    CHECK(d.resumes(at, d.silence_from(at), RATE), "a start in the middle, paused in the lead-in, to go on at full loudness");
+
+    // A jump or another track in the lead-in: the speaker is not awake yet, so the rest of the lead-in still comes
+    for (bool another : {false, true}) {
+        Bench c;
+        c.wish.sound.fade = fade;
+        c.play(path);
+        c.pass(RATE / 10);
+        if (another) c.play(path);
+        else c.seek(1);
+        CHECK(c.position() == (another ? 0 : 1), "the clock to be at the new place");
+        c.pass(RATE);
+        quiet = c.silence_from(0);
+        CHECK(quiet >= LEAD && quiet < LEAD + SOON, "the speaker still to get the whole lead-in");
+        CHECK(another ? quiet >= 0 && c.sounds(size_t(quiet), 0, 1000) : c.resumes(0, quiet, RATE), "then the sound asked for");
+    }
+}
+
+static void ends_and_devices(const Str& path, const Str& other) {
+    Watch watch("ends, joins and devices");
+    const Str brief = track(L"brief.wav", RATE / 10), joined = track(L"joined.wav", RATE);
+    {
+        Bench b;
+        b.play(brief);  // shorter than the lead-in
+        b.pass(RATE);
+        CHECK(!b.wish.on && b.silence_from(0) == LEAD && b.sounds(LEAD, 0, RATE / 10), "a track shorter than the lead-in to be heard whole");
+        CHECK(b.device.running, "after the end of a track the stream to be kept running");
+        size_t at = b.mark();
+        b.play(joined);
+        b.ask([&](Wish& w) { w.nexts++, w.has_next = true, w.next.path = other, w.next.token = 99; });
+        b.pass(RATE * 3 / 2);
+        int quiet = b.silence_from(at);
+        CHECK(quiet >= 0 && quiet < SOON && b.sounds(at + quiet, 0, RATE) && b.sounds(at + quiet + RATE, 0, 1000),
+              "the next track to start at once and the one after it to join without a gap");
+        CHECK(b.engine.now.source.token == 99 && b.position() > 0.3 && b.position() < 0.7, "the clock then to count the second one");
+    }
+    {
+        Bench b;
+        b.play(path);
+        b.pass(RATE);
+        b.stop(true);
+        CHECK(WaitForSingleObject(b.closed, 0) == WAIT_OBJECT_0 && b.device.running, "a stop to let go of the file while the stream goes on");
+        HANDLE alone = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(alone != INVALID_HANDLE_VALUE, "the file not to be held open");
+        if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
+
+        b.device.gone = true;  // while kept awake
+        b.pass(RATE);
+        CHECK(b.devices == 2 && !b.device.running, "a new device to be opened ahead of time, and left stopped");
+        b.play(path);
+        size_t at = b.mark();
+        b.pass(RATE);
+        CHECK(b.silence_from(at) == LEAD && b.sounds(at + LEAD, 0, 1000), "a new device to get the lead-in");
+
+        b.device.gone = true;  // while playing
+        b.turn();
+        const double there = b.position();
+        at = b.mark();
+        b.turn();
+        b.pass(RATE);
+        int quiet = b.silence_from(at);
+        CHECK(b.devices == 3 && quiet >= LEAD && quiet < LEAD + 8, "after the device is lost, the next one to get it too");
+        CHECK(b.resumes(at, quiet, int(llround(there * RATE))), "and the sound to go on from there");
+    }
+    {
+        Bench b;
+        b.play(path, 1, true);
+        b.pass(RATE);
+        CHECK(!b.device.running && b.position() == 1, "a track loaded paused to leave the stream stopped");
+        b.pause(false);
+        b.pass(RATE);
+        CHECK(b.silence_from(0) >= LEAD && b.silence_from(0) < LEAD + 8, "and to lead in when it is started");
+    }
+}
+
+// The stream stood still while the disk was slow, or the whole PC slept: the speaker may be asleep again.
+static void dozed_off(const Str& path, const Str& other) {
+    Watch watch("a speaker that dozed off");
+    for (bool jump : {false, true}) {
+        Bench b;
+        b.play(path);
+        b.pass(RATE * 2);
+        size_t at = b.mark();
+        b.slow = 100;
+        if (jump) b.seek(1);
+        else b.play(other);
+        b.pass(RATE);
+        CHECK(b.silence_from(at) >= 0 && b.silence_from(at) < SOON, "a quick open or jump to need no lead-in");
+        at = b.mark();
+        b.slow = 3000;
+        if (jump) b.seek(1);
+        else b.play(other);
+        b.pass(RATE);
+        const int quiet = b.silence_from(at);
+        CHECK(quiet >= LEAD && quiet < LEAD + 8, "after the stream stood still for long, the lead-in to come again");
+        CHECK(jump ? b.resumes(at, quiet, RATE) : b.sounds(at + size_t(quiet), 0, 1000), "and then the sound asked for");
+    }
+    {
+        Bench b;  // the same, with the sound asked for paused: the silence that follows wakes the speaker from the start
+        b.play(path);
+        b.pass(RATE * 2);
+        b.slow = 3000;
+        b.play(other, 0, true);
+        size_t at = b.mark();
+        b.pass(RATE / 10);
+        b.pause(false);
+        b.pass(RATE);
+        CHECK(b.silence_from(at) == LEAD && b.sounds(at + LEAD, 0, 1000), "a stream started late by the silence to count from there");
+    }
+    for (bool noticed : {false, true}) {
+        Bench b;
+        b.play(path);
+        b.pass(RATE * 2);
+        b.stop();
+        b.pass(RATE);
+        size_t at = b.mark();
+        slept += 2000;  // busy, not asleep
+        b.play(other);
+        b.pass(RATE);
+        CHECK(b.silence_from(at) >= 0 && b.silence_from(at) < SOON, "a short hold-up to need no lead-in");
+        b.stop();
+        b.pass(RATE);
+        slept += 10000;  // the PC sleeps, and the stream lives through it
+        at = b.mark();
+        if (noticed) b.turn(), b.pass(RATE / 10);
+        b.play(other);
+        b.pass(RATE);
+        CHECK(b.silence_from(at) == LEAD && b.sounds(at + LEAD, 0, 1000), "after the PC slept, the lead-in to come again");
+    }
+}
+
+// A device that stops taking sound must not keep the thread busy for ever.
+static void stalled(const Str& path) {
+    Watch watch("a stalled device");
+    for (int stuck : {100, SOON}) {
+        Bench b;
+        b.play(path);
+        b.pass(RATE);
+        b.stop();
+        b.device.stuck = stuck;
+        b.pass(AWAKE - RATE);
+        CHECK(b.device.running, "the stream to be kept for the whole time");
+        b.pass(RATE * 5);
+        CHECK(!b.device.running && b.asked >= 3000, "a device that never empties to be stopped all the same");
+    }
+}
+
+// Windows audio restarts: for some seconds no device can be opened.
+static void restarting(const Str& path) {
+    Watch watch("Windows audio restarting");
+    for (int failing : {2, 1000}) {
+        Bench b;
+        b.play(path);
+        b.pass(RATE);
+        b.stop();
+        b.pass(RATE);
+        b.failures = failing;
+        b.device.gone = true;
+        b.pass(RATE * 2);
+        CHECK(b.devices == 2 && !b.open, "a second try not to come at once");
+        b.pass(RATE * 28);
+        if (failing == 2) CHECK(b.devices == 4 && b.open && !b.device.running, "a speaker to be held ready once it can be opened again");
+        else CHECK(b.devices == 5 && !b.open && b.asked == INFINITE, "the tries to end after a few");
+    }
+    Bench b;
+    b.play(path);
+    b.pass(RATE);
+    b.stop();
+    b.failures = 1;
+    b.device.gone = true;
+    b.pass(RATE);
+    b.play(path);
+    CHECK(b.devices == 3 && b.device.running, "Play not to wait for the next try");
+}
+
+static void sleeping_speaker() {
+    const Str path = track(L"song.wav", 5 * RATE), other = track(L"other.wav", 3 * RATE);
+    lead_in(path);
+    stays_awake(path, other);
+    interrupted_lead_in(path, false);
+    interrupted_lead_in(path, true);
+    ends_and_devices(path, other);
+    dozed_off(path, other);
+    stalled(path);
+    restarting(path);
+}
+
 int wmain(int argc, wchar_t** argv) {
     dir = start(argc, argv);
     if (argc < 3) return 2;
@@ -610,5 +1051,6 @@ int wmain(int argc, wchar_t** argv) {
     piece_waves();
     leveller_wiring();
     read_errors();
+    sleeping_speaker();
     return finish("audio");
 }
