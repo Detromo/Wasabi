@@ -41,6 +41,8 @@ static void options() {
     CHECK(gives({L"--sleep=0"}, {{Verb::Sleep, 0}}) && gives({L"--sleep=1440"}, {{Verb::Sleep, 1440}}), "sleep 0 and a day");
     CHECK(gives({}, {}) && gives({L"", L"C:\\a.mp3", L"record", L"50", L"a--record"}, {}), "file names are not options");
     CHECK(gives({L"--add", L"C:\\a.mp3"}, {}), "Explorer's --add to pass");
+    CHECK(gives({L"--Play"}, {{Verb::Play}}) && gives({L"--VOLUME=30"}, {{Verb::Volume, 30}}) &&
+              gives({L"--Stop-Recording", L"--stop-recording"}, {{Verb::StopRecording}}), "capitals to be taken");
     CHECK(gives({L"--show", L"--sleep=5", L"--record", L"--stop", L"--next", L"C:\\a.mp3", L"--volume=30"},
                 {{Verb::Volume, 30}, {Verb::Next}, {Verb::Stop}, {Verb::Record}, {Verb::Sleep, 5}, {Verb::Show}}),
           "one order of carrying out, whatever the order typed");
@@ -51,7 +53,7 @@ static void options() {
     for (const wchar_t* bad : {L"--volume=101", L"--volume=-1", L"--volume=+5", L"--volume=", L"--volume= 5", L"--volume=5 ",
                                L"--volume=5x", L"--volume=0x10", L"--volume=5.5", L"--volume=\xFF15", L"--volume=99999999999999999999",
                                L"--sleep=1441", L"--sleep=", L"--sleep=-5", L"--sleep=4294967296",
-                               L"--volume", L"--sleep", L"--recrod", L"--Record", L"--record=1", L"--record ", L"--records",
+                               L"--volume", L"--sleep", L"--recrod", L"--record=1", L"--record ", L"--records",
                                L"--recor", L"--", L"-", L"-record", L"-intro.mp3", L"--register", L"--add=1"}) {
         CHECK(refused({bad}), "a bad option or value to be refused");
         CHECK(refused({L"--record", bad}) && refused({bad, L"--record"}), "and nothing else on the line to be done");
@@ -63,7 +65,28 @@ static void options() {
     Commands got;
     Str why;
     parse_commands({L"--" + Str(100000, L'a')}, got, why);
-    CHECK(!why.empty() && why.size() < 100, "a short reason for a very long word");
+    CHECK(why.find(Str(58, L'a')) != Str::npos && why.find(Str(59, L'a')) == Str::npos && why.size() < 600,
+          "a very long word to be cut short");
+
+    auto reason = [](const std::vector<Str>& words) {
+        Commands none;
+        Str said;
+        parse_commands(words, none, said);
+        return said;
+    };
+    const Str list = reason({L"--help"});
+    CHECK(!list.compare(0, 8, L"Options:") && reason({L"--play", L"--HELP"}) == list, "--help to give the list");
+    for (const wchar_t* one : {L"--play", L"--pause", L"--stop", L"--next", L"--previous", L"--record", L"--stop-recording",
+                               L"--show", L"--volume=", L"--sleep=", L"--help"})
+        CHECK(list.find(Str(L"\n") + one) != Str::npos, "every option to be listed");
+    CHECK(reason({L"--Pley"}) == L"Wasabi does not know \"--Pley\". Nothing was done.\n\n" + list, "what was mistyped");
+    CHECK(reason({L"--volume"}) == L"Add a number: --volume=50" && reason({L"--Sleep"}) == L"Add a number: --sleep=30",
+          "a number to be asked for");
+    CHECK(list.find(L"\n--play: play\n") != Str::npos && list.find(L"--volume=50: set the volume") != Str::npos, "what each does");
+    CHECK(reason({L"--volume=101"}) == L"Volume must be 0 to 100", "the volumes there are");
+    CHECK(reason({L"--sleep=1441"}) == L"Sleep must be 0 to 1440 minutes", "the sleep times there are");
+    CHECK(reason({L"--play", L"--pause"}) == L"--play and --pause cannot be used together", "which two");
+    CHECK(reason({L"--volume=1", L"--next", L"--volume=2"}) == L"--volume=1 and --volume=2 cannot be used together", "two values");
 }
 
 // The bytes by hand: a count, then verb and value, 32 bits each, low byte first

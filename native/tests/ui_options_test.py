@@ -32,7 +32,7 @@ STEREO, HIGH = "Stereo (two channels)", "Higher sample rate (48 kHz, larger file
 ALWAYS = "Stereo (always on for other programs)"
 WM_HOTKEY, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN, HOTKEY_PLAY = 0x312, 0x202, 0x203, 0x204, 2
 RECORDING = ["Microphone", OTHERS, FLAC, STEREO, HIGH, "Shortcut key for recording"]
-LEVELLER = "Make quiet parts louder, loud parts softer"
+LEVELLER = "Within a song: quiet parts louder, loud parts softer"
 SLEEP_OFF = ("Sleep timer (stops the music)", ["Off"])
 
 for name, result, arguments in (
@@ -377,8 +377,8 @@ class Tests(WindowTest):
         self.assertNotIn("Locked while recording", items["Recording"][2])
         self.assertEqual(list(items[SLEEP_OFF[0]][2]), ["Off"] + [f"{n} minutes" for n in (15, 30, 45, 60, 90)])
         self.assertEqual(sleep_menu(app), SLEEP_OFF)
-        self.assertFalse(items[LEVELLER][0])
-        self.assertIn("Same loudness for every track (ReplayGain)", items)
+        self.assertFalse(items["Even out song volume"][2][LEVELLER][0])
+        self.assertIn("Off: play songs as they are", items["Even out song volume"][2])
         for moved in ("Microphone", "Shortcut key for recording"):
             self.assertNotIn(moved, items, "still in the main menu as well")
         app.close()
@@ -389,7 +389,7 @@ class Tests(WindowTest):
         for name, message in ((FLAC, "Next recordings: FLAC"), (STEREO, "Next recordings: stereo"), (HIGH, "Next recordings: 48 kHz")):
             Menu(app).choose("Recording", name)
             self.assertEqual(said(app), message)
-        Menu(app).choose(LEVELLER)
+        Menu(app).choose("Even out song volume", LEVELLER)
         self.assertEqual(said(app), "Quiet and loud parts evened out")
         app.close()
         keys = ("record_flac", "record_stereo", "record_48k", "record_playing", "leveller")
@@ -398,7 +398,7 @@ class Tests(WindowTest):
         items = menu_of(app)
         self.assertEqual([items["Recording"][2][n][:2] for n in RECORDING[1:5]],
                          [(False, True), (True, True), (True, True), (True, True)])
-        self.assertTrue(items[LEVELLER][0])
+        self.assertTrue(items["Even out song volume"][2][LEVELLER][0])
         Menu(app).choose("Recording", STEREO)  # off again
         Menu(app).choose("Recording", OTHERS)
         self.assertEqual(said(app), "Next recordings: other programs, not the mic")

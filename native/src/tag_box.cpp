@@ -214,20 +214,31 @@ void editor(App& a, TrackId id, const Str& path, const TagFields& was, const Tag
         for (auto& thread : a.savers) thread.join();
         a.savers.clear();
     }
+    if (a.measuring && std::any_of(a.meter_todo.begin(), a.meter_todo.end(), [&](const Track& t) { return same_file(t.audio(), path); }))
+        a.owed.push_back(path);
+    std::vector<Track> songs{a.list.at(id)};  // what was measured of this file goes over to its new date and size
+    for (TrackId one : a.list.tracks)
+        if (one != id && same_file(a.list.at(one).audio(), path)) songs.push_back(a.list.at(one));
     const App::Released released = a.release(id);
     // Kept as the place to go on from, so that it is not lost if Wasabi is closed during the save
     if (released.at >= 0) a.resume = released.track, a.resume_at = released.at;
     a.tagging.push_back(path);
-    LoudnessScan* loud = nullptr;  // the window's loudness scan, once it has one
-    a.savers.emplace_back([=, window = a.window, wait = a.tag_ms, token = a.token] {
+    LoudnessScan* loud = a.meter.get();  // it and the store live until this thread has been joined
+    a.savers.emplace_back([=, store = a.loudness.get(), window = a.window, wait = a.tag_ms, token = a.token] {
         auto* done = new Tagged{id, path, {}, false, strict_year, was, now, {}, released, token};
         if (loud) loud->release(path, 5000);  // can take that long: never on the window's thread
         Sleep(wait);
+        store->wait(5000);
+        std::vector<std::pair<const Track*, Loudness>> measured;
+        for (const Track& song : songs)
+            if (Loudness known; store->find(song, known)) measured.emplace_back(&song, known);
         for (int tries = 0; tries < 10; tries++) {  // a thread may still be closing the file
             done->saved = write_tags(path, was, now, done->error);
             if (done->saved || done->error != L"Another program is using the file") break;
             Sleep(50);
         }
+        if (Stamp stamp; done->saved && stamp_of(path, stamp))
+            for (const auto& [song, known] : measured) store->put(*song, stamp, known);
         done->tags = read_tags(path);
         if (!PostMessageW(window, WM_TAGGED, 0, LPARAM(done))) delete done;
     });
@@ -336,6 +347,15 @@ void App::tags_saved(void* result) {
     if (was.cut && !leaving) cut_load();
     plan_next();
     scan();
+    // The scan was to measure it: now it can
+    if (std::erase_if(owed, [&](const Str& one) { return same_file(one, done->path); }) && !leaving) {
+        Loudness known;
+        if (!measuring) measure(false);
+        else if (!loudness->find(list.at(done->id), known)) {
+            meter->start({list.at(done->id)});
+            meter_todo.push_back(list.at(done->id));
+        }
+    }
     name_window();
     show();
     dirty_all();
@@ -346,7 +366,7 @@ void App::tags_saved(void* result) {
         if (IsIconic(window)) show_window();
         tell_box(done->saved ? done->error + L"." : not_saved(done->path, done->error, leaving));
         // Again, with what was typed. Not if the message is about where a file is now
-        if (!done->saved && !has(done->error, L"kept as") && !closing && !leaving && !asking && listed(*this, done->id) && !busy(done->id))
+        if (!done->saved && !has(done->error, L"kept as") && !closing && !leaving && !asking && !busy(done->id))
             return editor(*this, done->id, done->path, done->was, done->typed, done->strict_year);
     }
     close_if_done();

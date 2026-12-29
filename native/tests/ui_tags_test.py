@@ -30,6 +30,11 @@ VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE = 9, 13, 0x1B, 0x20
 TITLE, ARTIST, ALBUM, TRACK, YEAR, GENRE, HINT, OK, CANCEL = 100, 101, 102, 103, 104, 105, 120, 1, 2
 EDIT = "Edit title, artist, album\u2026"
 STILL_SAVING = "Still saving the song details"
+WM_ENDSESSION = 0x16
+COMMANDS, PLAY, PAUSE = 0x31435257, 3, 4
+EVEN_OUT, MEASURE = "Even out song volume", "Measure new songs"
+MEASURED = "Songs measured. Now choose Even out song volume in the menu"
+ALL_MEASURED, MEASURING = "All songs are already measured", "Measuring songs\u2026"
 SAVING, SAVED = "Saving the song details\u2026", "Song details saved"
 UNSAFE = "Wasabi cannot safely edit this file. It was not changed."
 READING = "Reading the song details\u2026"
@@ -851,7 +856,13 @@ class Tests(WindowTest):
 
         def look(when):
             about = Focus(cb=ctypes.sizeof(Focus))
-            user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(box, None), ctypes.byref(about))
+
+            def at_start():  # the program posts what takes the caret there, after the box has the keyboard
+                user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(box, None), ctypes.byref(about))
+                return (app.send(EM_GETSEL, window=title) >> 16, app.send(EM_GETFIRSTVISIBLE, window=title)) == (0, 0) \
+                    and about.rect.left < 40 * app.scale
+
+            app.wait(at_start, f"the beginning of the title, {when}", 5)
             self.assertEqual((app.send(EM_GETFIRSTVISIBLE, window=title), app.send(EM_GETSEL, window=title) >> 16), (0, 0), when)
             self.assertEqual(about.caret, title, when)
             self.assertLess(about.rect.left, 40 * app.scale, f"the caret is not at the start, {when}")
@@ -959,6 +970,155 @@ class Tests(WindowTest):
         self.choose_edit(app)
         self.says(app, "The file is read-only. Untick Read-only in its properties")
         self.assertEqual(self.dialogs(app), [])
+        app.close()
+
+    # ---- with the measured loudness
+
+    def measure(self, app, then=MEASURED):
+        Menu(app).choose(EVEN_OUT, MEASURE)
+        app.wait(lambda: said(app) == then, f"'{then}', not '{said(app)}'", 60)
+
+    def measured_files(self):
+        """The file names that loudness.txt has."""
+        path = os.path.join(self.box.data, "loudness.txt")
+        if not os.path.exists(path):
+            return set()
+        with open(path, encoding="utf-8") as f:
+            return {os.path.basename(line.split("\t")[0]) for line in f if "\t" in line}
+
+    def listed(self, app, count):
+        app.wait(lambda: len(self.rows(app)) == count, "the list")
+        time.sleep(0.7)  # its own reading of the files
+
+    def test_33_a_saved_song_keeps_what_was_measured(self):
+        self.flac(comments=["TITLE=Alpha"])
+        app = self.start()
+        self.listed(app, 1)
+        self.measure(app)
+        self.save(app, self.edit(app), title="Anew")
+        self.says(app, SAVED)
+        self.measure(app, ALL_MEASURED)
+        app.close()
+
+    def test_34_windows_shutting_down_during_a_save_keeps_what_was_measured(self):
+        path = self.flac(comments=["TITLE=Alpha"])
+        self.box.env["WASABI_TEST_SAVE_MS"] = str(SLOW)
+        app = self.start()
+        self.listed(app, 1)
+        self.measure(app)
+        self.save(app, self.edit(app), title="Anew")
+        self.says(app, SAVING)
+        app.send(WM_ENDSESSION, 1, 0)  # returns when the save is done and all is let go of
+        self.assertIn("TITLE=Anew", flac_parts(path)[0])
+        app.kill()
+        app = self.open()
+        self.listed(app, 1)
+        self.measure(app, ALL_MEASURED)
+        app.close()
+
+    def test_35_measuring_leaves_a_file_that_is_being_saved_alone(self):
+        path = self.flac(comments=["TITLE=Alpha"])
+        self.flac("b.flac", ["TITLE=Other"])
+        self.box.env["WASABI_TEST_SAVE_MS"] = "8000"
+        app = self.start()
+        self.listed(app, 2)
+        self.save(app, self.edit(app), title="Slow")
+        self.says(app, SAVING)
+        self.measure(app)
+        self.assertEqual(self.measured_files(), {"b.flac"}, "the file that is being saved was opened")
+        self.measure(app, STILL_SAVING)
+        app.wait(lambda: said(app) == SAVED, "the save", 30)
+        self.assertIn("TITLE=Slow", flac_parts(path)[0])
+        self.measure(app)
+        self.assertEqual(self.measured_files(), {"a.flac", "b.flac"})
+        app.close()
+
+    def test_36_a_song_saved_during_a_scan_is_measured_after(self):
+        silence(self.box.path("b.wav"), 1200)  # takes a while
+        os.link(self.box.path("b.wav"), self.box.path("b1.wav"))
+        os.link(self.box.path("b.wav"), self.box.path("b2.wav"))
+        for what, save_ms in (("the scan still runs", 500), ("the scan has ended", 20000)):
+            with self.subTest(what):
+                path = self.flac("z.flac", ["TITLE=Alpha"])
+                store = os.path.join(self.box.data, "loudness.txt")
+                if os.path.exists(store):
+                    os.remove(store)
+                self.box.env["WASABI_TEST_SAVE_MS"] = str(save_ms)
+                app = self.start()
+                self.listed(app, 4)
+                self.select(app, 3)
+                Menu(app).choose(EVEN_OUT, MEASURE)
+                self.save(app, self.edit(app), title="Anew")
+                app.wait(lambda: "TITLE=Anew" in flac_parts(path)[0], "the save", 40)
+                app.wait(lambda: "z.flac" in self.measured_files(), "the saved song to be measured", 60)
+                app.wait(lambda: len(self.measured_files()) == 4, "all of them", 60)
+                self.assertNotIn("could not be read", said(app))
+                app.close()
+
+    def command(self, app, verb):
+        """As a second start of Wasabi with --play or --pause."""
+        class Message(ctypes.Structure):
+            _fields_ = [("kind", ctypes.c_size_t), ("size", ctypes.c_uint32), ("at", ctypes.c_void_p)]
+
+        data = ctypes.create_string_buffer(struct.pack("<iii", 1, verb, 0), 12)
+        message = Message(COMMANDS, 12, ctypes.addressof(data))
+        self.assertEqual(app.send(WM_COPYDATA, 0, ctypes.addressof(message)), 1)
+        time.sleep(0.1)
+
+    def saving_what_plays(self):
+        self.flac()
+        self.box.env["WASABI_TEST_SAVE_MS"] = str(SLOW)
+        app = self.start()
+        app.key(drive.VK_RETURN)
+        app.wait(lambda: app.title() != "Wasabi", "music", ui_test.SPEAKER_LIMIT)
+        self.save(app, self.edit(app), title="Slow")
+        self.says(app, SAVING)  # said once the file has been let go of
+        return app
+
+    def test_38_pause_from_another_start_during_a_save_is_kept(self):
+        app = self.saving_what_plays()
+        self.command(app, PAUSE)
+        self.says(app, SAVED)
+        time.sleep(1)
+        self.assertEqual(app.title(), "Wasabi", "it played again although --pause was sent")
+        app.close()
+
+    def test_39_play_from_another_start_does_not_lose_the_song_that_is_saved(self):
+        app = self.saving_what_plays()
+        self.command(app, PLAY)
+        self.says(app, SAVED)
+        app.wait(lambda: app.title().endswith("Slow - Wasabi"), f"the song to come back, not '{app.title()}'", ui_test.SPEAKER_LIMIT)
+        app.close()
+
+    def test_37_a_failed_save_comes_back_also_after_the_list_was_replaced(self):
+        path = self.flac()
+        before = whole(path)
+        elsewhere = os.path.join(os.path.dirname(self.box.music), "elsewhere")
+        os.makedirs(elsewhere)
+        other = os.path.join(elsewhere, "b.flac")
+        make_flac(other, ["TITLE=Elsewhere"])
+        app = self.start()
+        box = self.edit(app)
+        self.hand_over(app, other)
+        app.wait(lambda: [("Elsewhere" in n, "Alpha" in n) for n, _ in self.rows(app)] == [(True, False)], "the other folder's list")
+        create = ctypes.windll.kernel32.CreateFileW
+        create.restype = wintypes.HANDLE
+        held = create(path, 0x80000000, 0, None, 3, 0, None)  # as a program that shares it with nothing
+        self.assertNotEqual(held, wintypes.HANDLE(-1).value)
+        try:
+            self.type(app, box, TITLE, "Kept")
+            user32.PostMessageW(box, WM_COMMAND, OK, 0)
+            self.gone(app, box)
+            self.assertIn("were not saved", self.message(app))
+            box = self.dialog(app)
+            self.assertEqual(self.read(app, self.item(box, TITLE)), "Kept", "what was typed is gone")
+        finally:
+            drive.kernel32.CloseHandle(wintypes.HANDLE(held))
+        self.assertEqual(whole(path), before)
+        user32.PostMessageW(box, WM_COMMAND, OK, 0)
+        self.gone(app, box)
+        self.says(app, SAVED)
+        self.assertIn("TITLE=Kept", flac_parts(path)[0])
         app.close()
 
 

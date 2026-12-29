@@ -124,7 +124,7 @@ $opus = "$native\build\opus\libopus.a"
 
 # ui_flac_test.py records with a stand-in: the test build just made, with tests\fake_recorder.cpp for its recorder.
 # Into build\test\fake only and under another name, so that it can never be Wasabi.exe.
-if ($scripts | Where-Object { $_.name -eq 'ui_flac_test' }) {
+if ($scripts | Where-Object { $_.name -in 'ui_flac_test', 'ui_commands_test' }) {
     $fake = "$out\fake"
     New-Item -ItemType Directory -Force $fake | Out-Null
     $strip = '-Os', '-flto'

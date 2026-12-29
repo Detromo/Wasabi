@@ -5,6 +5,7 @@
 #include "access.h"
 #include "audio.h"
 #include "core.h"
+#include "loudness.h"
 #include "shell.h"
 #include "skin.h"
 #include "sleep.h"
@@ -15,6 +16,7 @@ constexpr double NONE = -1;  // an unmarked side of the clip
 constexpr UINT WM_PRESS = WM_APP + 9, WM_CONVERTED = WM_APP + 10;
 constexpr UINT WM_TAGGED = WM_APP + 12;  // tags were saved, or could not be
 constexpr UINT WM_TAGS_READ = WM_APP + 13;
+constexpr UINT WM_COMMANDS = WM_APP + 11;  // commands of another start wait to be carried out
 
 enum class On { Nothing, Move, Grip, Button, SkinChip, Speed, Visual, Clock, Clip, Mute, Gain, Volume, Seek, Fader, Level, Rows, Wave, Text };  // Text: title and messages
 struct Spotted { On on = On::Nothing; int i = 0; };
@@ -173,6 +175,7 @@ struct App {
     void plan_next();
     void audio_event(WPARAM, int);
     Source source(TrackId, int token);
+    float now_gain = 0, next_gain = 0;  // what the player was given for current and next
     Sound sound() const;
     void send_sound() { player->set(sound()); }
     void set_volume(int);
@@ -231,11 +234,38 @@ struct App {
     void stay_awake(const wchar_t* why = L"Sleep timer off, playing on");  // while it fades: the timer is off
     int sleep_shown = 0;               // minutes left, as last drawn
     Str notice;                        // stays until a click or key, under any other message
-    enum class Note { None, Flac, Music, Recording, Closing };  // what notice is about
+    enum class Note { None, Flac, Music, Recording, Closing, Measured, Folder };  // what notice is about
     Note note = Note::None;
     void keep(const Str&, Note);
     void drop(Note);                   // takes notice away if it is about this
     void message_news();               // tells a screen reader
+
+    // loudness: what files do not say themselves is measured here and kept in loudness.txt
+    std::unique_ptr<LoudnessStore> loudness;
+    std::unique_ptr<LoudnessScan> meter;  // made at the first measuring
+    bool measuring = false;               // asked for, and not yet ended or stopped
+    ScanProgress meter_before;            // counts of a stopped scan that is still ending
+    int unturned = 0;  // the playback a finished scan left at its volume: no sudden change
+    std::vector<Str> owed;  // files whose tags are being saved, taken out of a scan for it
+    std::vector<Str> failed;  // files that could not be measured: not tried again unless asked
+    bool again = false;       // a list was read while a scan ran: look once more when it ends
+    std::vector<Track> meter_todo;  // what the scan was given
+    bool unwritable = false;  // the data folder
+    int meter_left_out = 0;               // files on network drives
+    float gain_of(Track&);                // dB: the file's own first, never past the peak
+    bool album_loudness(const Track&, Loudness&);
+    void regain(bool chosen = false);                        // the gains may have changed
+    bool measure(bool asked = true);  // not asked: only what is unknown, and nothing is stopped
+    bool unmeasured(std::vector<Track>&, bool asked);                       // starts, or stops what is going on
+    bool stop_measuring();                // true: it was measuring
+    void measured();
+
+    // commands of another start of Wasabi (commands.h)
+    Commands pending;
+    bool quiet = false;  // started by a command that is not to take the keyboard
+    void obey(const Commands&);
+    void obey_pending();
+    void choose_sleep(int minutes);
 
     // screen reader
     Reader reader{*this};

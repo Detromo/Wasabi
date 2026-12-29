@@ -74,13 +74,7 @@ static void add_gains(Tags& tags, const Tags& file) {  // gain from the sound fi
 
 Source App::source(TrackId id, int number) {  // of a cue track that was resolved; if not, a file that cannot be read
     Track& t = list.at(id);
-    if (!t.scanned && set.replaygain) {
-        if (!t.piece()) t.tags = read_tags(t.path);
-        else add_gains(t.tags, read_tags(t.file));
-    }
-    float gain = set.replaygain && !std::isnan(t.tags.gain) ? t.tags.gain : 0;
-    if (gain > 0) gain = std::isnan(t.tags.peak) || t.tags.peak <= 0 ? 0 : std::max(0.f, std::min(gain, -20 * std::log10(t.tags.peak)));
-    return {number, t.audio(), gain, piece_of(t)};
+    return {number, t.audio(), gain_of(t), piece_of(t)};
 }
 
 Sound App::sound() const {
@@ -122,7 +116,9 @@ void App::play(TrackId id, double at, bool paused, bool by_user) {
     playing = true;
     drag_seconds = NONE;
     send_sound();
-    player->play(source(id, now_token = ++token), at, paused);
+    const Source s = source(id, now_token = ++token);
+    now_gain = s.gain;
+    player->play(s, at, paused);
     set_marks(from, to);  // also loops and plans the next track
     if (!list.at(id).scanned) scan();
     show();
@@ -135,6 +131,7 @@ void App::plan_next() {
     if (next >= 0 && (list.at(next).seconds == UNREADABLE || list.at(next).audio().empty() || saving_tags(next))) next = -1;
     if (next < 0) return player->queue_next(nullptr);
     Source s = source(next, next_token = ++token);
+    next_gain = s.gain;
     player->queue_next(&s);
 }
 
@@ -158,6 +155,7 @@ void App::audio_event(WPARAM event, int number) {
         failures = 0;
         current = next;
         now_token = number;
+        now_gain = next_gain;
         cursor = 0;
         if (along) select(current);
         cut_show(current);
@@ -405,13 +403,15 @@ void App::record() {
     taping = {set.record_stereo, set.record_48k, set.record_playing, L""};  // other programs play on Windows' default speaker
     taping_flac = set.record_flac;
     recorder = std::make_unique<Recorder>(window, out, set.mic, taping);
-    if (note != Note::Flac || !problem.empty()) dismiss();  // the record hotkey does not say that it was seen
+    if ((note != Note::Flac && note != Note::Folder) || !problem.empty()) dismiss();  // the record hotkey does not say that it was seen
+    const bool stopped = stop_measuring();
+    if (stopped) say(L"Stopped measuring to record");
     ask_mic();
     if (!taping.playing) SetTimer(window, T_MIC, 1000, nullptr);  // muted in Windows? Also asked in the background and in a pause
     else {
         const Str start = L"Recording other programs, not Wasabi", speaker = default_speaker();
         const Str heard = start + L". Heard on: " + speaker;
-        say(!speaker.empty() && fits(heard) ? heard : start);
+        if (!stopped) say(!speaker.empty() && fits(heard) ? heard : start);  // else that stays readable
     }
     show();
 }
@@ -578,6 +578,202 @@ void App::stay_awake(const wchar_t* why) {
     if (recorder || !sleeper.end || sleeper.level(GetTickCount64()) >= 1) return;
     set_sleep(0);
     say(why);
+}
+
+// ---- loudness
+
+// The whole album as one, if every file of it in the list is known and measured. A folder that is not all read yet may
+// hold more of the album.
+bool App::album_loudness(const Track& t, Loudness& out) {
+    if (t.tags.album.empty()) return false;
+    const Str folder = folder_of(t.audio());
+    std::vector<Track> members;
+    for (TrackId id : list.tracks) {
+        const Track& other = list.at(id);
+        if (!other.scanned && same(folder_of(other.audio().empty() ? other.path : other.audio()), folder)) return false;
+        if (!same_album(t, other)) continue;
+        if (members.size() >= 999) return false;  // no real album, and each one is looked at on the window's thread
+        members.push_back(other);
+    }
+    return !members.empty() && !loudness->album(members, out);
+}
+
+// The file's own value first, then what was measured. Never raised past the peak.
+float App::gain_of(Track& t) {
+    if (!set.replaygain) return 0;
+    if (!t.scanned) {  // the list is still being read: this file's tags are wanted now
+        if (!t.piece()) t.tags = read_tags(t.path);
+        else add_gains(t.tags, read_tags(t.file));
+    }
+    float gain = set.album_gain ? t.tags.album_gain : t.tags.gain;
+    float peak = set.album_gain ? t.tags.album_peak : t.tags.peak;
+    if (std::isnan(gain)) gain = t.tags.gain, peak = t.tags.peak;
+    // The store looks at the file's date: not on a network drive, which could hold up the window
+    if (std::isnan(gain) && loudness && !t.audio().empty() && !on_network(t.audio())) {
+        Loudness found;
+        bool have = set.album_gain && album_loudness(t, found);
+        if (!have) have = loudness->find(t, found);
+        if (have && !found.none()) gain = found.gain(), peak = found.peak;
+    }
+    if (std::isnan(gain)) return 0;
+    if (gain > 0) gain = std::isnan(peak) || peak <= 0 ? 0 : std::max(0.f, std::min(gain, -20 * std::log10(peak)));
+    return gain;
+}
+
+// What is playing starts again from the same place if its gain changed; else only what comes next is given anew.
+void App::regain(bool chosen) {
+    if (!playing || current < 0) return;
+    const bool may = chosen || unturned != now_token || player->paused();
+    if (gain_of(list.at(current)) != now_gain && may) play(current, player->seconds(), player->paused(), false);
+    else if (next >= 0 && gain_of(list.at(next)) != next_gain) plan_next();
+}
+
+// The songs of the list whose loudness is not known. False: the files are not all read yet
+bool App::unmeasured(std::vector<Track>& todo, bool asked) {
+    meter_left_out = 0;
+    if (!loudness->wait(0)) return false;
+    const ULONGLONG until = GetTickCount64() + 200;  // thousands of songs must not freeze the window
+    for (TrackId id : list.tracks) {
+        if (saving_tags(id)) continue;  // its save must not find it open
+        const Track& t = list.at(id);
+        const bool away = on_network(t.audio().empty() ? t.path : t.audio());
+        if (!t.scanned && !away) return false;
+        if (!std::isnan(t.tags.gain) || !std::isnan(t.tags.album_gain)) continue;
+        if (!asked && (t.seconds == UNREADABLE ||
+                       std::any_of(failed.begin(), failed.end(), [&](const Str& one) { return same(one, t.audio()); }))) continue;
+        Loudness known;
+        if (away) meter_left_out++;
+        // Past the time, the rest is not looked up here: the scan passes over what is known
+        else if (!t.audio().empty() && !(GetTickCount64() < until && loudness->find(t, known)) &&
+                 std::none_of(converting.begin(), converting.end(), [&](const Str& wav) { return same(wav, t.audio()); }))
+            todo.push_back(t);
+    }
+    return true;
+}
+
+// Asked: from the menu, which starts or stops. Else by itself, for evening out: quiet, and only what is not known.
+// true: a scan was started
+bool App::measure(bool asked) {
+    if (!asked) {
+        if (recorder || leaving || closing) return false;
+        if (measuring) return again = true, false;
+    }
+    if (recorder) return say(L"Measuring is locked while recording"), false;
+    if (stop_measuring()) return say(L"Stopped measuring"), false;
+    std::vector<Track> todo;
+    if (!unmeasured(todo, asked)) {
+        if (asked) say(L"Still reading the files. Try again in a moment");
+        return false;
+    }
+    if (todo.empty()) {
+        if (asked) say(!tagging.empty() ? L"Still saving the song details" : meter_left_out ? L"Files on network drives are not measured" : L"All songs are already measured");
+        return false;
+    }
+    if (!meter) meter = std::make_unique<LoudnessScan>(window, *loudness);
+    meter_before = meter->progress();
+    if (!meter_before.running) meter_before = {};
+    meter->start(todo);
+    const ScanProgress now = meter->progress();
+    if (!now.running && !now.total) return say(L"Could not start measuring"), false;
+    if (now.total < meter_before.done + int(todo.size())) meter_before = {};  // the last scan ended meanwhile: counts from 0
+    meter_todo = std::move(todo);
+    measuring = true;
+    if (asked) say(L"Measuring songs\u2026");
+    dirty_live();
+    return true;
+}
+bool App::stop_measuring() {
+    if (!measuring) return false;
+    measuring = false;
+    again = false;
+    owed.clear();
+    meter_todo.clear();
+    meter->cancel();
+    message_news();
+    dirty_live();
+    return true;
+}
+void App::measured() {
+    if (leaving || !measuring || meter->progress().running) return;  // closing, stopped, or another scan is going on
+    measuring = false;
+    const ScanProgress p = meter->progress();
+    const int bad = std::max(0, p.unreadable - meter_before.unreadable), good = std::max(0, p.done - meter_before.done - bad);
+    Str text = set.replaygain ? L"Songs evened out. Turn VOL up if it is too quiet"
+                              : L"Songs measured. Now choose Even out song volume in the menu";
+    Str unread;  // at the end of the message, so that the news is read first
+    if (bad || meter_left_out || p.not_saved) {
+        text = std::to_wstring(good) + (good == 1 ? L" song measured" : L" songs measured");
+        if (bad) {
+            Str name;
+            const ULONGLONG until = GetTickCount64() + 200;  // as in unmeasured()
+            for (const Track& t : meter_todo) {  // what has no result failed
+                if (GetTickCount64() >= until) break;
+                Loudness known;
+                Stamp stamp;
+                if (loudness->find(t, known)) continue;
+                failed.push_back(t.audio());
+                if (name.empty() && stamp_of(t.audio(), stamp)) name = called(t);
+            }
+            unread = bad == 1 && !name.empty() ? L". Could not read: " + name : L". " + std::to_wstring(bad) + L" could not be read";
+        }
+    }
+    if (meter_left_out) text += L". " + std::to_wstring(meter_left_out) + L" on network drives left out";
+    if (unwritable && good) text = L"Songs measured, but only until you close Wasabi";
+    else if (p.not_saved) text += L". Could not be saved";
+    else if (!bad && !meter_left_out && set.replaygain && playing && !player->paused() && gain_of(list.at(current)) != now_gain)
+        text = L"Songs evened out from the next one on";
+    text += unread;
+    // News of a failure stays until it has been seen
+    if ((bad || meter_left_out || p.not_saved || unwritable) && note != Note::Flac) keep(text, Note::Measured);
+    else say(text);
+    message_news();
+    dirty_live();
+    unturned = now_token;  // the song that is heard keeps its volume until it is played again
+    regain();
+    meter_todo.clear();
+    if (std::exchange(again, false) && set.replaygain) measure(false);
+}
+
+// ---- commands of another start of Wasabi
+
+void App::choose_sleep(int minutes) {
+    set_sleep(minutes);
+    say(minutes ? L"Sleep timer: stops in " + std::to_wstring(minutes) + (minutes == 1 ? L" minute" : L" minutes") : Str(L"Sleep timer off"));
+}
+
+// Each states a result, none toggles. While recording, nothing that works the player does anything.
+void App::obey(const Commands& commands) {
+    for (const Command& command : commands) {
+        switch (command.verb) {
+            case Verb::Volume: set_volume(command.value); break;
+            case Verb::Previous: if (!recorder) skip(-1); break;
+            case Verb::Next: if (!recorder) skip(1); break;
+            case Verb::Play:
+                if (recorder) break;
+                if (playing) {
+                    if (player->paused()) pause();
+                    break;
+                }
+                // Not the song whose tags are being saved: it comes back by itself, and asking would end that
+                if (const TrackId id = set.cut && cut_track >= 0 ? cut_track : selected(); id < 0 || !saving_tags(id)) play_key();
+                break;
+            case Verb::Pause: if (!recorder && (!playing || !player->paused())) pause(); break;  // also during a save of tags
+            case Verb::Stop: if (!recorder) stop(); break;  // stop() would end a recording
+            case Verb::Record: if (!recorder) remote(WM_HOTKEY, HOTKEY_RECORD, 0); break;  // as the hotkey does
+            case Verb::StopRecording: if (recorder) stop_recording(); break;
+            case Verb::Sleep: choose_sleep(command.value); break;
+            case Verb::Show:
+                if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+                SetForegroundWindow(window);
+                break;
+        }
+    }
+}
+void App::obey_pending() {
+    if (leaving) return;  // waiting to close: nothing from outside starts anything
+    Commands now;
+    now.swap(pending);
+    obey(now);
 }
 
 // ---- screen reader
@@ -1128,6 +1324,8 @@ void App::scanned(void* result) {
     }
     if (cue_tracks && playing && next < 0) plan_next();  // the one after may have been waiting for its sheet
     cut_check();  // its sheet may have been read just now
+    if (batch->last && set.album_gain) regain();  // the whole album is known only now
+    if (batch->last && set.replaygain) measure(false);  // every list that has been read is evened out
     name_window();
     if (open(Panel::Playlist)) dirty(rows_area());
     dirty_live();
@@ -1157,6 +1355,10 @@ bool App::refused(const std::vector<TrackId>& ids) {
 App::Released App::release(TrackId id) {
     stop_scan(1000);
     Str file = list.at(id).audio();
+    if (meter) {
+        meter->release(file, 1000);
+        std::erase_if(meter_todo, [&](const Track& t) { return same(t.audio(), file); });  // not one that could not be read
+    }
     auto holds = [&](TrackId other) { return other == id || (other >= 0 && same(list.at(other).audio(), file)); };
     Released was;
     if (wave && holds(cut_track)) cut_unload(), was.cut = true;
@@ -1329,6 +1531,8 @@ void App::finish_edit() {
         return set_fader(i, int(std::round(std::clamp(value, -100.0, 100.0))));
     }
     TrackId id = edit_what;
+    Loudness known;  // goes with the file to its new name
+    const bool keep_loud = !on_network(list.at(id).path) && loudness->find(list.at(id), known);
     Released was = release(id);
     Str old = list.at(id).path, error, path;
     for (int tries = 0; tries < 10; tries++) {  // a thread may still be closing the file
@@ -1340,6 +1544,8 @@ void App::finish_edit() {
     else {
         auto times = marks->of(old);
         list.at(id).path = path;
+        Stamp stamp;
+        if (keep_loud && stamp_of(path, stamp)) loudness->put(list.at(id), stamp, known);
         marks->put(old, {});
         marks->put(path, times);
         cancel_edit();
@@ -1610,9 +1816,17 @@ void App::main_menu(bool keyboard) {
     add_menu(r, k, L"Shortcut key for recording");
     add_menu(menu, r, L"Recording");
     add_menu(menu, o, L"Play on");
+    HMENU l = CreatePopupMenu();
+    if (recorder) add(l, 0, L"Measuring is locked while recording", false, false);
+    add(l, 2, L"Off: play songs as they are", !set.replaygain);
+    add(l, 16, L"Same volume for every song (best for mixed songs)", set.replaygain && !set.album_gain);
+    add(l, 17, L"Same volume for every album (keeps its quiet songs quiet)", set.replaygain && set.album_gain);
+    add_line(l);
+    add(l, 18, measuring ? L"Stop measuring songs" : L"Measure new songs", false, !recorder);
+    add_line(l);
+    add(l, 15, L"Within a song: quiet parts louder, loud parts softer", set.leveller);
+    add_menu(menu, l, L"Even out song volume");
     add(menu, 1, L"Media keys and Windows media controls", set.media_keys);
-    add(menu, 2, L"Same loudness for every track (ReplayGain)", set.replaygain);
-    add(menu, 15, L"Make quiet parts louder, loud parts softer", set.leveller);
     add_line(menu);
     add(menu, 7, L"Stop after this track\tCtrl+V", stop_after, playing);
     add(menu, 8, L"Go to a time…\tCtrl+J", false, playing);
@@ -1640,9 +1854,7 @@ void App::main_menu(bool keyboard) {
         set.mic = choice == 100 ? L"" : mics[choice - 101];
         ask_mic();
     } else if (choice >= 20) {
-        int minutes = SLEEPS[choice - 20];
-        set_sleep(minutes);
-        say(minutes ? L"Sleep timer: stops in " + std::to_wstring(minutes) + L" minutes" : Str(L"Sleep timer off"));
+        choose_sleep(SLEEPS[choice - 20]);
     } else if (choice == 11) {
         set.record_playing = !set.record_playing;
         ask_mic();  // the microphone's level was not followed while it was not to be used
@@ -1665,11 +1877,17 @@ void App::main_menu(bool keyboard) {
         set.media_keys = !set.media_keys;
         name_window();
         if (set_media_keys(window, set.media_keys) < 4 && set.media_keys) say(L"Another program uses some of the media keys");
-    } else if (choice == 2) {
-        set.replaygain = !set.replaygain;
-        if (playing) play(current, player->seconds(), player->paused(), false);
-        say(set.replaygain ? L"Loudness evened out where files say how" : L"Loudness as in the files");
-    } else if (choice == 3) bookmark();
+    } else if (choice == 2 || choice == 16 || choice == 17) {
+        set.replaygain = choice != 2;
+        if (set.replaygain) set.album_gain = choice == 17;
+        regain(true);
+        say(choice == 2 ? L"Songs play at their own volume" : choice == 16 ? L"Songs now play at about the same volume"
+                                                                         : L"Albums now play at about the same volume");
+        std::vector<Track> todo;
+        if (set.replaygain && !recorder && !measuring && !unmeasured(todo, false)) say(L"Reading the files first, then measuring");
+        else if (set.replaygain && measure(false)) say(L"Measuring songs first, then evening them out");
+    } else if (choice == 18) measure();
+    else if (choice == 3) bookmark();
     else if (choice == 4) run(B_EQ);
     else if (choice == 5) run(B_SKINS);
     else if (choice == 6) key(1000, false);
@@ -2192,6 +2410,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
                 waiting_add.clear();
                 open_files(std::move(waiting));
                 waiting.clear();
+                obey_pending();  // they came with the files
             }
             return 0;
         case WM_LBUTTONDOWN: dismiss(); press(*this, x, y, false); motion(*this, x, y); return 0;
@@ -2263,6 +2482,17 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         case WM_CONVERTED: converted(reinterpret_cast<void*>(l)); return 0;
         case WM_TAGGED: tags_saved(reinterpret_cast<void*>(l)); return 0;
         case WM_TAGS_READ: tags_read(reinterpret_cast<void*>(l)); return 0;
+        case WM_COMMANDS:
+            if (waiting.empty() && waiting_add.empty()) obey_pending();  // else after the files have opened
+            return 0;
+        case WM_LOUDNESS:
+            if (w == LOUDNESS_READ) {
+                regain();
+                if (set.replaygain) measure(false);
+            }
+            else if (w == LOUDNESS_ENDED) measured();
+            else if (measuring) dirty_live();
+            return 0;
         case WM_SIZE:
             if (w == SIZE_MINIMIZED) KillTimer(window, T_TICK);
             else if (w == SIZE_RESTORED && player) show();
@@ -2277,6 +2507,12 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_COPYDATA: {
+            if (Commands got; received_commands(l, got)) {  // answered at once, carried out after
+                if (pending.size() >= 60) return FALSE;  // full: say that it was not taken
+                pending.insert(pending.end(), got.begin(), got.end());
+                PostMessageW(window, WM_COMMANDS, 0, 0);
+                return TRUE;
+            }
             std::vector<Str> paths;
             bool only_add = false;
             if (!received_files(l, paths, &only_add)) return FALSE;
@@ -2367,9 +2603,13 @@ void App::close(bool session_ends) {
     media_state(window, MediaState::Off, L"", L"", L"");
     halt(true);
     stop_scan(2000);
+    ShowWindow(window, SW_HIDE);  // what follows may take seconds
     cut_unload();
     for (auto& t : savers) t.join();  // closing lets a clip finish
     savers.clear();
+    measuring = false;
+    meter.reset();  // closes its file and saves. After the savers, which use it
+    if (loudness) loudness->save();
     set_media_keys(window, false);
     set_record_hotkey(window, L"off");
     mic.reset();
@@ -2399,6 +2639,7 @@ bool App::start(HINSTANCE module) {
     // WS_SYSMENU and WS_MINIMIZEBOX: the taskbar button can minimize and close
     window = CreateWindowExW(WS_EX_APPWINDOW, CLASS, L"Wasabi", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, 0, 0, 10, 10, nullptr, nullptr, module, nullptr);
     if (!window) return false;
+    loudness = std::make_unique<LoudnessStore>(data + L"\\loudness.txt", window);  // before any list loads
     list.sort = set.sort;
     list.repeat = set.repeat;
     list.shuffle = set.shuffle;
@@ -2422,6 +2663,10 @@ bool App::start(HINSTANCE module) {
     player->output(set.output);
     send_sound();
     resize(set.x, set.y);
+    const Str probe = data + L"\\write " + std::to_wstring(GetCurrentProcessId()) + L".test";
+    HANDLE tried = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (tried != INVALID_HANDLE_VALUE) CloseHandle(tried);
+    else unwritable = true, keep(L"Wasabi cannot save its settings. Changes are lost when you close it", Note::Folder);
     Str error;
     std::vector<Str> queued;  // read first: loading a list of one's own writes the queue file anew, with an empty queue
     if (Playlist saved; GetFileAttributesW((data + L"\\queue.m3u8").c_str()) != INVALID_FILE_ATTRIBUTES && saved.load_m3u(data + L"\\queue.m3u8", error))
@@ -2455,14 +2700,16 @@ bool App::start(HINSTANCE module) {
     int number;
     keep_last = resume < 0 && (away || (list.sheets_left && !list.folder.empty() && split_cue_path(set.last_file, cue, number)));
     if (resume >= 0) select(resume);
-    if (set.on_top) SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    if (set.on_top) SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (!set_record_hotkey(window, set.hotkey)) say(L"Another program uses " + set.hotkey + L". Right-click to pick other keys");
     if (set.media_keys) set_media_keys(window, true);
     accept_drops(window);
     if (set.cut) cut_show(selected());
-    ShowWindow(window, SW_SHOW);
-    SetForegroundWindow(window);
-    SetFocus(window);
+    ShowWindow(window, quiet ? SW_SHOWNOACTIVATE : SW_SHOW);
+    if (!quiet) {
+        SetForegroundWindow(window);
+        SetFocus(window);
+    }
     ask_mic();
     return true;
 }
@@ -2480,24 +2727,49 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR line, int) {
     DWORD got = GetEnvironmentVariableW(L"RECORDER_DATA", text, MAX_PATH * 4);  // another settings folder, for tests
     bool testing = got && got < MAX_PATH * 4;
     if (!testing) got = GetEnvironmentVariableW(L"APPDATA", text, MAX_PATH * 4);
-    it.data = Str(text, got) + (testing ? L"" : L"\\Workstation");
+    const Str place(text, got);  // portable: a folder "Wasabi data" beside the program
+    it.data = data_folder(exe, testing ? place : L"", testing ? L"" : place, testing);
     wchar_t short_minute[8];  // tests of the sleep timer cannot wait a quarter of an hour
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_MINUTE_MS", short_minute, 8) - 1 < 6) it.minute_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SPARE_MB", short_minute, 8) - 1 < 7) it.spare = ULONGLONG(wcstoul(short_minute, nullptr, 10)) << 20;  // a full disk
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SCAN_MS", short_minute, 8) - 1 < 6) it.scan_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_SAVE_MS", short_minute, 8) - 1 < 6) it.tag_ms = unsigned(wcstoul(short_minute, nullptr, 10));
     if (testing && GetEnvironmentVariableW(L"WASABI_TEST_ASK_MS", short_minute, 8) - 1 < 6) it.ask_ms = unsigned(wcstoul(short_minute, nullptr, 10));
-    CreateDirectoryW(it.data.c_str(), nullptr);
-    auto files = command_line_files();
-    bool only_add = wcsstr(line, L"--add ") == line;
-    if (!testing && !first_instance(L"Workstation.Wasabi")) {
-        if (send_to_first(CLASS, files, only_add)) return 0;
-        if (!first_instance(L"Workstation.Wasabi")) return 1;  // it hangs; otherwise it has just ended, so go on
+    Commands commands;
+    Str why;
+    if (!parse_commands(command_line_words(), commands, why)) {  // nothing of such a line is done
+        const bool help = !why.compare(0, 8, L"Options:");
+        MessageBoxW(nullptr, why.c_str(), L"Wasabi", MB_OK | (help ? MB_ICONINFORMATION : MB_ICONWARNING));
+        return help ? 0 : 1;
     }
+    auto files = command_line_files();
+    bool only_add = !_wcsnicmp(line, L"--add ", 6);
+    bool single = !testing;
+    Str instance_name = L"Workstation.Wasabi";
+    wchar_t test_name[40];  // tests of the handoff: a name of their own, never that of the user's copy
+    if (testing && GetEnvironmentVariableW(L"WASABI_TEST_INSTANCE", test_name, 40) - 1 < 39)
+        single = true, instance_name += Str(L".test.") + test_name;
+    if (single && !first_instance(instance_name.c_str())) {
+        // Commands alone do not send an empty list of files, which would bring the window forward
+        bool sent = (files.empty() && !commands.empty()) || send_to_first(CLASS, files, only_add);
+        if (sent && !commands.empty()) sent = send_commands(CLASS, commands);
+        if (sent) return 0;
+        if (!first_instance(instance_name.c_str()))  // it hangs; otherwise it has just ended, so go on
+            return MessageBoxW(nullptr, L"Wasabi is busy, so this was not done. Try again in a moment", L"Wasabi", MB_OK | MB_ICONINFORMATION), 1;
+    }
+    bool opens = commands.empty() || !files.empty(), show = false;
+    for (const Command& command : commands) {
+        show |= command.verb == Verb::Show;
+        opens |= command.verb == Verb::Play || command.verb == Verb::Record || command.verb == Verb::Show;
+    }
+    if (!opens) return 2;  // no copy is open for this to act on
+    it.quiet = !commands.empty() && files.empty() && !show;
+    CreateDirectoryW(it.data.c_str(), nullptr);
     it.out = recordings_dir(folder_of(folder_of(folder_of(exe))) + L"\\.env");
     app = &it;
     if (!it.start(module)) return 1;
     if (!files.empty()) only_add ? it.add_from_explorer(files) : it.open_files(files);
+    it.obey(commands);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         TranslateMessage(&m);

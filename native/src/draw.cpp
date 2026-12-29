@@ -477,6 +477,12 @@ void App::title_lines(Str& title, Str& info) {
     std::vector<std::pair<Str, Str>> warnings;  // in full, and short
     if (!recorder && !playing && current >= 0 && set.record_playing) warnings.emplace_back(L"R: OTHER PROGRAMS", L"R: OTHERS");
     if (!converting.empty()) warnings.emplace_back(L"Making the FLAC\u2026", L"FLAC\u2026");
+    if (measuring) {
+        const ScanProgress p = meter->progress();
+        const int all = std::max(0, p.total - meter_before.done), at = std::min(all, std::max(0, p.done - meter_before.done) + 1);
+        const Str of = std::to_wstring(at), total = std::to_wstring(all);
+        if (all) warnings.emplace_back(L"Measuring " + of + L" of " + total, of + L"/" + total);
+    }
     if (sleep_shown) warnings.emplace_back(L"sleep " + std::to_wstring(sleep_shown) + L" min", L"sleep " + std::to_wstring(sleep_shown));
     if (warnings.empty()) return;
     auto put = [&](const Str& text) {  // behind the details, else instead of them. What is being recorded always stays
